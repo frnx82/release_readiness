@@ -5800,14 +5800,18 @@
                 prRow.style.display = 'none';
             }
 
-            // Same image used by several workloads with different versions
+            // Same image used by several workloads with different versions + excluded infra workloads
             const conflictsEl = document.getElementById('qa-conflicts');
+            const notes = [];
             if (data.conflicts && data.conflicts.length) {
-                conflictsEl.style.display = 'block';
-                conflictsEl.innerHTML = '⚠️ Image name conflicts:<br>' + data.conflicts.map(_qaEsc).join('<br>');
-            } else {
-                conflictsEl.style.display = 'none';
+                notes.push('⚠️ Image name conflicts:<br>' + data.conflicts.map(_qaEsc).join('<br>'));
             }
+            if (data.excluded && data.excluded.length) {
+                notes.push(`<span style="color:var(--text2)">🚫 Excluded from version.yaml (${data.excluded.length}): `
+                           + data.excluded.map(_qaEsc).join(', ') + '</span>');
+            }
+            conflictsEl.style.display = notes.length ? 'block' : 'none';
+            conflictsEl.innerHTML = notes.join('<br>');
 
             document.getElementById('qa-count-nominated').textContent = data.nominated_count || 0;
             document.getElementById('qa-count-prod').textContent = data.prod_count || 0;

@@ -151,6 +151,12 @@ spec:
           value: "org/app-deployment"                          # ← Repo for version.yaml (e2e, prod, preprod branches)
         - name: QA_NAMESPACE
           value: "uat-testing"                                 # ← Kubernetes namespace for QA environment
+        # Workloads NEVER written to version.yaml (shared infra). Deployment/StatefulSet
+        # names starting with any of these (case-insensitive) are left out. "" = none.
+        - name: VERSION_YAML_EXCLUDE_PREFIXES
+          value: "redis,jaeger,httpd,prometheus,python"
+        - name: VERSION_YAML_EXCLUDE_KINDS
+          value: "Deployment,StatefulSet"
         - name: QA_TEST_REPO
           value: "org/e2e-app-repo"                            # ← Repo with E2E test pipeline workflows
         - name: QA_TEST_SMOKE_WORKFLOW

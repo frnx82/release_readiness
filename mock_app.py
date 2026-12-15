@@ -59,6 +59,9 @@ MOCK_SERVICES = [
     # Simulate a rolling deployment (new version being deployed)
     {"name":"data-processor","kind":"Deployment","image":"registry.example.com/processor:v2.1.0","image_tag":"v2.1.0","helm_version":"processor-chart-0.3.0","replicas":1,"desired_replicas":2,"updated_replicas":1,"available_replicas":1,"unavailable_replicas":1,"available":False,"rollout_status":"rolling","rollout_detail":"Rolling update: 1/2 updated, 1/2 ready"},
     # CronJob
+    # Shared infrastructure — never written to version.yaml (VERSION_YAML_EXCLUDE_PREFIXES)
+    {"name":"redis-master","kind":"StatefulSet","image":"registry.example.com/redis:7.2.4","image_tag":"7.2.4","helm_version":"redis-18.6.1","replicas":1,"desired_replicas":1,"updated_replicas":1,"available":True,"rollout_status":"running","rollout_detail":"1/1 ready"},
+    {"name":"jaeger-collector","kind":"Deployment","image":"registry.example.com/jaeger-collector:1.53.0","image_tag":"1.53.0","helm_version":"jaeger-1.0.2","replicas":1,"desired_replicas":1,"updated_replicas":1,"available_replicas":1,"unavailable_replicas":0,"available":True,"rollout_status":"running","rollout_detail":"1/1 ready"},
     # CronJobs — 3 jobs rendered by ONE Helm chart (release "report-jobs", same image + chart)
     {"name":"report-daily","kind":"CronJob","helm_release":"report-jobs","image":"registry.example.com/report-gen:v1.0.2","image_tag":"v1.0.2","helm_version":"report-jobs-0.1.0","replicas":1,"desired_replicas":1,"available":True,"rollout_status":"running","rollout_detail":"Scheduled: 0 2 * * *"},
     {"name":"report-weekly","kind":"CronJob","helm_release":"report-jobs","image":"registry.example.com/report-gen:v1.0.2","image_tag":"v1.0.2","helm_version":"report-jobs-0.1.0","replicas":1,"desired_replicas":1,"available":True,"rollout_status":"running","rollout_detail":"Scheduled: 0 3 * * 0"},
@@ -1828,13 +1831,39 @@ def _mock_image_app_name(image, fallback=''):
     return last.split(':', 1)[0] or fallback
 
 
+_MOCK_EXCLUDE_PREFIXES = tuple(p.strip().lower() for p in os.environ.get(
+    'VERSION_YAML_EXCLUDE_PREFIXES', 'redis,jaeger,httpd,prometheus,python').split(',') if p.strip())
+_MOCK_EXCLUDE_KINDS = {k.strip() for k in os.environ.get(
+    'VERSION_YAML_EXCLUDE_KINDS', 'Deployment,StatefulSet').split(',') if k.strip()}
+
+
+def _mock_excluded(name, kind):
+    return (bool(_MOCK_EXCLUDE_PREFIXES) and kind in _MOCK_EXCLUDE_KINDS
+            and (name or '').lower().startswith(_MOCK_EXCLUDE_PREFIXES))
+
+
 def _mock_build_e2e_apps(board):
-    """apps keyed by image name: board nominations + non-nominated prod versions."""
-    nominated = {n: s for n, s in (board.get('services') or {}).items() if not s.get('is_custom')}
+    """apps keyed by image name: board nominations + non-nominated prod versions
+    (infra workloads matching VERSION_YAML_EXCLUDE_PREFIXES are left out)."""
+    excluded = []
+    all_noms = board.get('services') or {}
+    nominated = {}
+    for n, s in all_noms.items():
+        if s.get('is_custom'):
+            continue
+        if _mock_excluded(n, s.get('kind', 'Deployment')):
+            excluded.append(f"{n} ({s.get('kind', 'Deployment')}, board)")
+            continue
+        nominated[n] = s
     nominated_apps = {_mock_image_app_name(s.get('image'), n) for n, s in nominated.items()}
     apps, details = {}, {}
     for svc in list_prod_services().get_json()['services']:  # production versions
         name = svc['name']
+        if name in all_noms:
+            continue
+        if _mock_excluded(name, svc.get('kind', 'Deployment')):
+            excluded.append(f"{name} ({svc.get('kind', 'Deployment')}, production)")
+            continue
         app_name = _mock_image_app_name(svc.get('image'), name)
         if name in nominated or app_name in nominated_apps or app_name in apps:
             continue
@@ -1853,7 +1882,7 @@ def _mock_build_e2e_apps(board):
     preview = sorted(({'app': n, **apps[n], **{k: details[n][k] for k in ('source', 'workloads', 'kind')}}
                       for n in apps), key=lambda r: (r['source'] != 'board', r['app']))
     nom = sum(1 for d in details.values() if d['source'] == 'board')
-    return {'apps': apps, 'yaml': '\n'.join(lines) + '\n', 'preview': preview,
+    return {'apps': apps, 'yaml': '\n'.join(lines) + '\n', 'preview': preview, 'excluded': excluded,
             'nominated_count': nom, 'prod_count': len(apps) - nom}
 
 
@@ -1940,6 +1969,7 @@ def qa_prepare():
         'version_yaml': built['yaml'],
         'release_date': rd,
         'conflicts': [],
+        'excluded': built['excluded'],
         'generated_at': now,
         'prepared_at': now,
         'uat_branch': 'uat',

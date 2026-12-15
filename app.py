@@ -5490,7 +5490,26 @@ def _image_app_name(image, fallback=''):
     return last.split(':', 1)[0] or fallback
 
 
-def _build_apps_manifest(board, prod_services):
+# ── Workloads never written to version.yaml ─────────────────────────────────
+# Shared infrastructure (Redis, Jaeger, httpd, Prometheus, utility python pods…)
+# that is not deployed through the release version.yaml. Matched on the
+# Deployment/StatefulSet NAME, case-insensitive "starts with".
+#   VERSION_YAML_EXCLUDE_PREFIXES — comma-separated (set to "" to exclude nothing)
+#   VERSION_YAML_EXCLUDE_KINDS    — kinds the rule applies to
+VERSION_YAML_EXCLUDE_PREFIXES = tuple(
+    p.strip().lower() for p in
+    os.getenv('VERSION_YAML_EXCLUDE_PREFIXES', 'redis,jaeger,httpd,prometheus,python').split(',') if p.strip())
+VERSION_YAML_EXCLUDE_KINDS = {
+    k.strip() for k in os.getenv('VERSION_YAML_EXCLUDE_KINDS', 'Deployment,StatefulSet').split(',') if k.strip()}
+
+
+def _excluded_from_version_yaml(name, kind):
+    """True if this workload must never appear in version.yaml (prefix rule)."""
+    return (bool(VERSION_YAML_EXCLUDE_PREFIXES) and kind in VERSION_YAML_EXCLUDE_KINDS
+            and (name or '').lower().startswith(VERSION_YAML_EXCLUDE_PREFIXES))
+
+
+def _build_apps_manifest(board, prod_services, excluded=None):
     """Merge board nominations with non-nominated prod workloads, keyed by IMAGE name.
 
     Returns (apps, details, conflicts):
@@ -5498,11 +5517,21 @@ def _build_apps_manifest(board, prod_services):
       details   {app_name: {'source': 'board'|'production', 'workloads': [...], 'kind': str}}
       conflicts [str]  — two workloads sharing one image name with different versions
     Board nominations win over prod. Custom (non-K8s) components are skipped
-    because they have no container image / helm chart to deploy.
+    because they have no container image / helm chart to deploy. Workloads
+    matching VERSION_YAML_EXCLUDE_PREFIXES are skipped too; if `excluded` (a list)
+    is passed, their names are appended to it so callers can show what was left out.
     """
     apps, details, conflicts = {}, {}, []
+    excluded = excluded if excluded is not None else []
+
+    def _skip(name, kind, source):
+        if _excluded_from_version_yaml(name, kind):
+            excluded.append(f'{name} ({kind}, {source})')
+            return True
+        return False
+
     nominated = {name: svc for name, svc in (board.get('services') or {}).items()
-                 if not svc.get('is_custom')}
+                 if not svc.get('is_custom') and not _skip(name, svc.get('kind', 'Deployment'), 'board')}
     nominated_apps = {_image_app_name(svc.get('image'), name) for name, svc in nominated.items()}
 
     def _put(app_name, entry, source, workload, kind):
@@ -5521,7 +5550,9 @@ def _build_apps_manifest(board, prod_services):
 
     for svc in prod_services or []:
         name = svc.get('name')
-        if not name or name in nominated:
+        if not name or name in nominated or name in (board.get('services') or {}):
+            continue
+        if _skip(name, svc.get('kind', 'Deployment'), 'production'):
             continue
         app_name = _image_app_name(svc.get('image'), name)
         if app_name in nominated_apps:
@@ -6873,12 +6904,14 @@ def _build_e2e_apps(board):
     prod_services, err = _fetch_prod_services_or_error()
     if err:
         raise _ProdUnavailable(err + _PROD_REQUIRED_HINT)
-    apps, details, conflicts = _build_apps_manifest(board, prod_services)
+    excluded = []
+    apps, details, conflicts = _build_apps_manifest(board, prod_services, excluded)
     nominated_count = sum(1 for d in details.values() if d['source'] == 'board')
     return {
         'apps': apps,
         'details': details,
         'conflicts': conflicts,
+        'excluded': excluded,
         'nominated_count': nominated_count,
         'prod_count': len(apps) - nominated_count,
         'yaml': _format_apps_yaml(apps),
@@ -7280,6 +7313,7 @@ def qa_prepare():
                 'version_yaml': version_yaml,
                 'apps_preview': preview,
                 'conflicts': built['conflicts'],
+                'excluded': built['excluded'],
                 'release_date': release_date,
                 'nominated_count': nom_count,
                 'prod_count': prod_count,
@@ -7341,6 +7375,7 @@ def qa_prepare():
         'prod_count': prod_count,
         'total': len(built['apps']),
         'conflicts': built['conflicts'],
+        'excluded': built['excluded'],
     }), 202
 
 
@@ -7365,6 +7400,7 @@ def qa_prepare_status():
         'total_count': st.get('total_count', 0),
         'apps': st.get('apps_preview', []),
         'conflicts': st.get('conflicts', []),
+        'excluded': st.get('excluded', []),
         'release_date': st.get('release_date'),
         'prepared_at': st.get('prepared_at'),
         'prepared_by': st.get('prepared_by'),
@@ -7516,7 +7552,8 @@ def qa_prepare_prod():
         # Production gets ONLY the nominated apps (same minimal `apps:` format as
         # e2e/uat — keyed by image name). Non-nominated apps are already in prod.
         # Custom (non-K8s) components have no image/helm chart and are skipped.
-        apps, details, conflicts = _build_apps_manifest(board, [])
+        excluded = []
+        apps, details, conflicts = _build_apps_manifest(board, [], excluded)
 
         if not apps:
             _qa_state.update({'prod_status': 'error', 'error': 'No nominated services on the board'})
@@ -7579,6 +7616,7 @@ def qa_prepare_prod():
             'services': nominated_services,
             'apps': _apps_preview(apps, details),
             'conflicts': conflicts,
+            'excluded': excluded,
             'total': len(nominated_services)
         })
 

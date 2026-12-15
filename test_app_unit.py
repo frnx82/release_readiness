@@ -1280,6 +1280,57 @@ class HelmGroupingTests(unittest.TestCase):
 
 
 # ════════════════════════════════════════════════════════════════════════════
+class VersionYamlExcludeTests(unittest.TestCase):
+    """Infra Deployments/StatefulSets (redis, jaeger, httpd, prometheus, python…) are
+    never written to version.yaml."""
+    PROD = [
+        {'name': 'billing-service', 'kind': 'Deployment', 'image': 'r/billing:v2.3.3', 'image_tag': 'v2.3.3',
+         'helm_version': 'billing-chart-0.5.0'},
+        {'name': 'redis-master', 'kind': 'StatefulSet', 'image': 'r/redis:7.2.4', 'image_tag': '7.2.4',
+         'helm_version': 'redis-18.6.1'},
+        {'name': 'Jaeger-Collector', 'kind': 'Deployment', 'image': 'r/jaeger-collector:1.53', 'image_tag': '1.53'},
+        {'name': 'httpd-proxy', 'kind': 'Deployment', 'image': 'r/httpd:2.4', 'image_tag': '2.4'},
+        {'name': 'prometheus-server', 'kind': 'Deployment', 'image': 'r/prometheus:2.48', 'image_tag': '2.48'},
+        {'name': 'python-utils', 'kind': 'Deployment', 'image': 'r/python:3.12', 'image_tag': '3.12'},
+        {'name': 'python-batch', 'kind': 'CronJob', 'image': 'r/pybatch:v1', 'image_tag': 'v1'},  # other kind
+    ]
+
+    def test_defaults(self):
+        self.assertEqual(rr.VERSION_YAML_EXCLUDE_PREFIXES, ('redis', 'jaeger', 'httpd', 'prometheus', 'python'))
+        self.assertEqual(rr.VERSION_YAML_EXCLUDE_KINDS, {'Deployment', 'StatefulSet'})
+
+    def test_infra_excluded_from_prod_versions(self):
+        excluded = []
+        apps, _, _ = rr._build_apps_manifest({'services': {}}, self.PROD, excluded)
+        self.assertEqual(set(apps), {'billing', 'pybatch'})   # CronJob not covered by the kind rule
+        self.assertEqual(len(excluded), 5)
+        self.assertTrue(any(e.startswith('Jaeger-Collector') for e in excluded), 'case-insensitive')
+
+    def test_nominated_infra_also_excluded(self):
+        board = {'services': {'redis-master': {'kind': 'StatefulSet', 'image': 'r/redis:7.4', 'image_tag': '7.4'},
+                              'billing-service': {'kind': 'Deployment', 'image': 'r/billing:v2.4.1',
+                                                  'image_tag': 'v2.4.1'}}}
+        excluded = []
+        apps, _, _ = rr._build_apps_manifest(board, self.PROD, excluded)
+        self.assertNotIn('redis', apps)
+        self.assertEqual(apps['billing']['image_version'], 'v2.4.1')
+        self.assertIn('redis-master (StatefulSet, board)', excluded)
+        self.assertNotIn('redis-master (StatefulSet, production)', excluded, 'reported once')
+
+    def test_rule_configurable_and_disableable(self):
+        with mock.patch.object(rr, 'VERSION_YAML_EXCLUDE_PREFIXES', ()):
+            self.assertIn('redis', rr._build_apps_manifest({'services': {}}, self.PROD)[0])
+        with mock.patch.object(rr, 'VERSION_YAML_EXCLUDE_KINDS', {'Deployment', 'StatefulSet', 'CronJob'}):
+            self.assertNotIn('pybatch', rr._build_apps_manifest({'services': {}}, self.PROD)[0])
+
+    def test_e2e_build_reports_excluded(self):
+        with mock.patch.object(rr, '_fetch_prod_services_or_error', return_value=(self.PROD, None)):
+            built = rr._build_e2e_apps({'services': {}})
+        self.assertNotIn('redis', built['yaml'])
+        self.assertEqual(len(built['excluded']), 5)
+
+
+# ════════════════════════════════════════════════════════════════════════════
 class AppsExportTests(unittest.TestCase):
     def setUp(self):
         shutil.rmtree(rr.BOARD_DATA_DIR, ignore_errors=True)
