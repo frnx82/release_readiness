@@ -293,11 +293,12 @@ spec:
               key: default-spaces
               optional: true
         # ════════════════════════════════════════════════════════════
-        # Production Cluster — Remote OpenShift/K8s (Prod Env tab)
+        # Production Cluster — Remote GDC Kubernetes cluster (Prod Env tab)
         # ════════════════════════════════════════════════════════════
-        # Create secret:
+        # Create secret (api-url = the `server:` from the PROD cluster's kubeconfig,
+        # see `gdcloud clusters credentials update <cluster>`):
         #   kubectl create secret generic release-readiness-prod \
-        #     --from-literal=api-url=https://api.openshift-prod.example.com:6443 \
+        #     --from-literal=api-url=https://<prod-cluster-api-ip>:443 \
         #     --from-literal=token=eyJhbGciOiJSUzI1NiIs... \
         #     --from-literal=namespace=prod-namespace \
         #     --from-literal=preprod-namespace=preprod-namespace \
@@ -377,9 +378,10 @@ spec:
 
         # ═══ UAT Cluster (Remote) ═════════════════════════════════
         # Only needed when DEPLOY_ENV=prod (app deployed in production).
-        # Create the secret:
+        # Create the secret (api-url = the `server:` from the UAT cluster's kubeconfig,
+        # see `gdcloud clusters credentials update <cluster>`):
         #   kubectl create secret generic release-readiness-uat \
-        #     --from-literal=api-url=https://api.openshift-uat.example.com:6443 \
+        #     --from-literal=api-url=https://<uat-cluster-api-ip>:443 \
         #     --from-literal=token=eyJhbGciOiJSUzI1NiIs... \
         #     --from-literal=namespace=uat-namespace \
         #     -n YOUR_NAMESPACE

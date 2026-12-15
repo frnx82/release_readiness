@@ -3740,20 +3740,127 @@ def get_artifactory_versions(component_name):
 
 
 
-# ── Production Cluster (Remote OpenShift) ─────────────────────────────────────
-# Connect to a remote OpenShift/K8s production cluster to list live versions.
+# ── Production Cluster (Remote GDC Kubernetes cluster) ───────────────────────
+# Connect to a remote Kubernetes (GDC) production cluster to list live versions.
 # Required env vars:
-#   PROD_CLUSTER_API   - OpenShift API URL, e.g. https://api.openshift-prod.example.com:6443
+#   PROD_CLUSTER_API   - Kubernetes API server of the prod cluster — the `server:` in its
+#                        kubeconfig (GDC: gdcloud clusters credentials update), e.g. https://10.x.x.x:443
+#                        NOT the GDC org Management API server or a gateway/ingress IP.
 #   PROD_CLUSTER_TOKEN - ServiceAccount bearer token with 'view' role
 #   PROD_NAMESPACE     - Target namespace in the prod cluster
 # Optional:
 #   PROD_CLUSTER_CA_CERT   - Path to CA certificate file for SSL verification
 #   PROD_CLUSTER_VERIFY_SSL - Set to 'false' to disable SSL verification (not recommended)
 
+# ── Remote cluster bearer tokens: cleanup + diagnostics ──────────────────────
+def _clean_token(raw):
+    """Normalise a ServiceAccount token read from an env var / secret.
+
+    Common copy-paste mistakes that make the API server answer 401:
+      • trailing newline / spaces (secret created with --from-file or `echo`)
+      • surrounding quotes, or a leading "Bearer "
+      • still base64-encoded (copied from `kubectl get secret -o yaml` .data.token
+        without `base64 -d`) — a JWT starts with "eyJ", its base64 with "ZXlK"
+    """
+    if not raw:
+        return ''
+    tok = raw.strip().strip('"').strip("'").strip()
+    if tok.lower().startswith('bearer '):
+        tok = tok[7:].strip()
+    if tok.startswith('ZXlK') and '.' not in tok:
+        try:
+            decoded = base64.b64decode(tok + '=' * (-len(tok) % 4)).decode('utf-8').strip()
+            if decoded.startswith('eyJ') and decoded.count('.') == 2:
+                print('[k8s] ⚠️  Token was base64-encoded (copied from .data.token without decoding) — decoded it')
+                tok = decoded
+        except Exception:
+            pass
+    return tok
+
+
+def _token_info(token):
+    """Decode (WITHOUT verifying) a ServiceAccount JWT to explain 401s.
+    Returns dict: subject, issuer, expires (UTC str or None), expired (bool), kind."""
+    info = {'subject': None, 'issuer': None, 'expires': None, 'expired': False, 'kind': 'unknown'}
+    try:
+        parts = token.split('.')
+        if len(parts) != 3:
+            info['kind'] = 'not a JWT — not a Kubernetes ServiceAccount token (user/OIDC token, or malformed)'
+            return info
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + '=' * (-len(parts[1]) % 4)))
+        info['issuer'] = payload.get('iss')
+        info['subject'] = payload.get('sub') or (
+            f"system:serviceaccount:{payload.get('kubernetes.io/serviceaccount/namespace')}:"
+            f"{payload.get('kubernetes.io/serviceaccount/service-account.name')}")
+        exp = payload.get('exp')
+        if exp:
+            exp_dt = datetime.datetime.utcfromtimestamp(int(exp))
+            info['expires'] = exp_dt.strftime('%Y-%m-%d %H:%M UTC')
+            info['expired'] = exp_dt <= datetime.datetime.utcnow()
+            info['kind'] = 'short-lived (kubectl/oc create token)'
+        else:
+            info['kind'] = 'long-lived (service-account-token Secret)'
+    except Exception as e:
+        info['kind'] = f'undecodable ({type(e).__name__})'
+    return info
+
+
+def _explain_401(api_client):
+    """Human explanation for a 401 using the token the client actually sent."""
+    auth = (getattr(api_client, 'default_headers', None) or {}).get('Authorization', '')
+    token = auth[7:] if auth.lower().startswith('bearer ') else auth
+    if not token:
+        return 'no token was sent'
+    i = _token_info(token)
+    bits = []
+    if i['expired']:
+        bits.append(f"the token EXPIRED at {i['expires']} — it is a short-lived token (kubectl/oc create token, "
+                    f"1h by default). Use a long-lived service-account-token Secret instead "
+                    f"(manifests/uat-viewer-setup.yaml)")
+    elif i['expires']:
+        bits.append(f"token is short-lived (expires {i['expires']})")
+    if i['subject']:
+        bits.append(f"token identity: {i['subject']}")
+    if i['issuer']:
+        bits.append(f"issued by: {i['issuer']} — must be the cluster at {getattr(api_client.configuration, 'host', '?')}")
+    if not i['expired']:
+        bits.append('if not expired: the API URL is not that cluster\'s Kubernetes API server (on GDC: the org '
+                    'Management API server or a gateway/ingress IP instead of the kubeconfig server: from '
+                    '`gdcloud clusters credentials update`), the token belongs to a different cluster, its '
+                    'ServiceAccount/Secret was deleted or recreated, or it was pasted incorrectly')
+    if i['kind'].startswith('not a JWT') or i['kind'].startswith('undecodable'):
+        bits.append(f"token format: {i['kind']}")
+    return '; '.join(bits)
+
+
+@app.route('/api/remote-clusters/token-info')
+def remote_cluster_token_info():
+    """Diagnostics for remote cluster tokens (UAT / PROD / PREPROD) — never returns
+    the token itself. Shows identity, issuer, expiry and cleanup applied, which
+    is usually enough to explain an HTTP 401."""
+    out = {}
+    for prefix in ('UAT', 'PROD', 'PREPROD'):
+        raw = os.environ.get(f'{prefix}_CLUSTER_TOKEN', '')
+        api = os.environ.get(f'{prefix}_CLUSTER_API', '').strip()
+        if not raw and not api:
+            continue
+        tok = _clean_token(raw)
+        info = _token_info(tok) if tok else {}
+        out[prefix] = {
+            'api': api or '(not set)',
+            'token_set': bool(tok),
+            'token_length': len(tok),
+            'cleaned': tok != raw,   # whitespace/newline/quotes/base64 were fixed
+            **info,
+        }
+    return jsonify({'deploy_env': DEPLOY_ENV, 'clusters': out,
+                    'note': 'Env vars from Secrets are read at pod start — restart the pod after changing a token.'})
+
+
 def _get_prod_api_client():
     """Create a Kubernetes API client for the remote production cluster."""
-    prod_api = os.environ.get('PROD_CLUSTER_API', '')
-    prod_token = os.environ.get('PROD_CLUSTER_TOKEN', '')
+    prod_api = os.environ.get('PROD_CLUSTER_API', '').strip()
+    prod_token = _clean_token(os.environ.get('PROD_CLUSTER_TOKEN', ''))
     print(f'[prod] PROD_CLUSTER_API = {"SET (" + prod_api[:20] + "...)" if prod_api else "EMPTY"}')
     print(f'[prod] PROD_CLUSTER_TOKEN = {"SET (" + str(len(prod_token)) + " chars)" if prod_token else "EMPTY"}')
     if not prod_api or not prod_token:
@@ -3796,7 +3903,7 @@ def _get_prod_api_client():
 # ── UAT Cluster (Remote) ─────────────────────────────────────────────────────
 # Connect to a remote UAT cluster when app is deployed in production.
 # Required env vars (only when DEPLOY_ENV=prod):
-#   UAT_CLUSTER_API    - UAT OpenShift API URL
+#   UAT_CLUSTER_API    - Kubernetes API server of the UAT cluster (kubeconfig `server:`)
 #   UAT_CLUSTER_TOKEN  - ServiceAccount bearer token with 'view' role
 #   UAT_NAMESPACE      - Target namespace in the UAT cluster
 # Optional:
@@ -3804,8 +3911,8 @@ def _get_prod_api_client():
 
 def _get_uat_api_client():
     """Create a Kubernetes API client for the remote UAT cluster."""
-    uat_api = os.environ.get('UAT_CLUSTER_API', '')
-    uat_token = os.environ.get('UAT_CLUSTER_TOKEN', '')
+    uat_api = os.environ.get('UAT_CLUSTER_API', '').strip()
+    uat_token = _clean_token(os.environ.get('UAT_CLUSTER_TOKEN', ''))
     print(f'[uat-remote] UAT_CLUSTER_API = {"SET (" + uat_api[:20] + "...)" if uat_api else "EMPTY"}')
     print(f'[uat-remote] UAT_CLUSTER_TOKEN = {"SET (" + str(len(uat_token)) + " chars)" if uat_token else "EMPTY"}')
     if not uat_api or not uat_token:
@@ -3891,6 +3998,8 @@ def _probe_cluster(api_client, namespace, label='cluster'):
             namespace, limit=1, _request_timeout=_REMOTE_TIMEOUT)
     except Exception as e:
         reason = _friendly_k8s_error(e)
+        if isinstance(e, client.exceptions.ApiException) and e.status == 401:
+            reason += f' — {_explain_401(api_client)}'
         network_level = not isinstance(e, client.exceptions.ApiException)
         if network_level:
             msg = f'Cannot reach the {label} cluster ({host}): {reason}'
@@ -4125,8 +4234,8 @@ def _build_remote_api_client(prefix, log_prefix):
     default_headers — the kubernetes client's api_key mechanism is broken under
     gevent monkey.patch_all() (sends no token → 403 system:anonymous).
     """
-    api_url = os.environ.get(f'{prefix}_CLUSTER_API', '')
-    token = os.environ.get(f'{prefix}_CLUSTER_TOKEN', '')
+    api_url = os.environ.get(f'{prefix}_CLUSTER_API', '').strip()
+    token = _clean_token(os.environ.get(f'{prefix}_CLUSTER_TOKEN', ''))
     if not api_url or not token:
         return None, (f'{prefix}_CLUSTER_API {"✅" if api_url else "❌ EMPTY"} and '
                       f'{prefix}_CLUSTER_TOKEN {"✅" if token else "❌ EMPTY"} — both are required')

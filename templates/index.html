@@ -857,7 +857,7 @@
                 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
                     <div>
                         <h3 style="font-size:16px;margin:0">🏭 Production Environment — Live Services</h3>
-                        <p style="font-size:12px;color:var(--text2);margin:4px 0 0">Live versions from the production OpenShift cluster</p>
+                        <p style="font-size:12px;color:var(--text2);margin:4px 0 0">Live versions from the production GDC Kubernetes cluster</p>
                     </div>
                     <button class="btn btn-sm" onclick="loadProdServices()">🔄 Refresh</button>
                 </div>
@@ -2012,8 +2012,8 @@
                         </div>
                         <div style="margin-top:12px;padding:10px 14px;background:var(--bg);border-radius:8px;font-size:12px;color:var(--text2);border-left:3px solid var(--accent)">
                             💡 <strong>Setup:</strong> Create a read-only ServiceAccount on the remote cluster:<br>
-                            <code style="font-size:11px">oc create sa release-readiness-reader -n &lt;ns&gt;</code> then
-                            <code style="font-size:11px">oc adm policy add-role-to-user view system:serviceaccount:&lt;ns&gt;:release-readiness-reader -n &lt;ns&gt;</code>
+                            <code style="font-size:11px">kubectl apply -f manifests/uat-viewer-setup.yaml -n &lt;ns&gt;</code>
+                            (ServiceAccount + <code style="font-size:11px">view</code> RoleBinding + long-lived token Secret) on the target GDC cluster
                         </div>
                     </div>
 
@@ -2430,12 +2430,12 @@
                                     <tr style="border-bottom:1px solid var(--border)"><td style="padding:6px 10px"><code>CUSTOM_COMPONENTS</code></td><td style="padding:6px 10px">No</td><td style="padding:6px 10px">Non-K8s components (format: name:type:description,...)</td></tr>
                                     <tr style="border-bottom:1px solid var(--border)"><td style="padding:6px 10px"><code>SSL_VERIFY</code></td><td style="padding:6px 10px">No</td><td style="padding:6px 10px">Set to false for self-signed certs (default: true)</td></tr>
                                     <tr style="border-bottom:1px solid var(--border)"><td style="padding:6px 10px"><code>FLASK_SECRET_KEY</code></td><td style="padding:6px 10px">No</td><td style="padding:6px 10px">Session encryption key (auto-generated if not set)</td></tr>
-                                    <tr style="border-bottom:1px solid var(--border);background:rgba(16,185,129,.06)"><td style="padding:6px 10px"><code>PROD_CLUSTER_API</code></td><td style="padding:6px 10px">Prod</td><td style="padding:6px 10px">OpenShift Prod API URL (used when DEPLOY_ENV=uat)</td></tr>
+                                    <tr style="border-bottom:1px solid var(--border);background:rgba(16,185,129,.06)"><td style="padding:6px 10px"><code>PROD_CLUSTER_API</code></td><td style="padding:6px 10px">Prod</td><td style="padding:6px 10px">Prod GDC Kubernetes cluster API server URL (used when DEPLOY_ENV=uat)</td></tr>
                                     <tr style="border-bottom:1px solid var(--border);background:rgba(16,185,129,.06)"><td style="padding:6px 10px"><code>PROD_CLUSTER_TOKEN</code></td><td style="padding:6px 10px">Prod</td><td style="padding:6px 10px">ServiceAccount bearer token with 'view' role on prod namespace</td></tr>
                                     <tr style="border-bottom:1px solid var(--border);background:rgba(16,185,129,.06)"><td style="padding:6px 10px"><code>PROD_NAMESPACE</code></td><td style="padding:6px 10px">Prod</td><td style="padding:6px 10px">Target namespace in production cluster</td></tr>
                                     <tr style="border-bottom:1px solid var(--border);background:rgba(16,185,129,.06)"><td style="padding:6px 10px"><code>PROD_CLUSTER_VERIFY_SSL</code></td><td style="padding:6px 10px">No</td><td style="padding:6px 10px">Set to 'false' to disable SSL verification</td></tr>
-                                    <tr style="border-bottom:1px solid var(--border);background:rgba(245,158,11,.06)"><td style="padding:6px 10px"><code>UAT_CLUSTER_API</code></td><td style="padding:6px 10px">UAT*</td><td style="padding:6px 10px">OpenShift UAT API URL (used when DEPLOY_ENV=prod)</td></tr>
-                                    <tr style="border-bottom:1px solid var(--border);background:rgba(245,158,11,.06)"><td style="padding:6px 10px"><code>UAT_CLUSTER_TOKEN</code></td><td style="padding:6px 10px">UAT*</td><td style="padding:6px 10px">ServiceAccount bearer token for UAT namespace</td></tr>
+                                    <tr style="border-bottom:1px solid var(--border);background:rgba(245,158,11,.06)"><td style="padding:6px 10px"><code>UAT_CLUSTER_API</code></td><td style="padding:6px 10px">UAT*</td><td style="padding:6px 10px">UAT GDC Kubernetes cluster API server URL (used when DEPLOY_ENV=prod)</td></tr>
+                                    <tr style="border-bottom:1px solid var(--border);background:rgba(245,158,11,.06)"><td style="padding:6px 10px"><code>UAT_CLUSTER_TOKEN</code></td><td style="padding:6px 10px">UAT*</td><td style="padding:6px 10px">Long-lived ServiceAccount bearer token for UAT namespace (from the <code>release-readiness-viewer-token</code> Secret — not <code>create token</code>, which expires in 1h)</td></tr>
                                     <tr style="border-bottom:1px solid var(--border);background:rgba(245,158,11,.06)"><td style="padding:6px 10px"><code>UAT_NAMESPACE</code></td><td style="padding:6px 10px">UAT*</td><td style="padding:6px 10px">Target namespace in UAT cluster</td></tr>
                                     <tr style="border-bottom:1px solid var(--border);background:rgba(245,158,11,.06)"><td style="padding:6px 10px"><code>UAT_CLUSTER_VERIFY_SSL</code></td><td style="padding:6px 10px">No</td><td style="padding:6px 10px">Set to 'false' to disable SSL verification</td></tr>
                                     <tr style="border-bottom:1px solid var(--border);background:rgba(16,185,129,.06)"><td style="padding:6px 10px"><code>CONFLUENCE_MCP_URL</code></td><td style="padding:6px 10px">Wiki</td><td style="padding:6px 10px">Confluence MCP server endpoint URL</td></tr>
@@ -3966,10 +3966,10 @@
                             <p style="color:var(--text2);margin-bottom:16px">${d.error || 'Connection failed'}</p>
                             <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:16px;font-size:12px;line-height:1.8">
                                 <strong style="color:var(--text)">Required Environment Variables:</strong><br>
-                                <code style="color:var(--accent)">PROD_CLUSTER_API</code> — OpenShift API URL<br>
-                                <span style="color:var(--text2);margin-left:16px">e.g. https://api.openshift-prod.example.com:6443</span><br>
+                                <code style="color:var(--accent)">PROD_CLUSTER_API</code> — Kubernetes API server of the prod GDC cluster<br>
+                                <span style="color:var(--text2);margin-left:16px">The <code>server:</code> from that cluster's kubeconfig (<code>gdcloud clusters credentials update &lt;cluster&gt;</code>), e.g. https://10.x.x.x:443</span><br>
                                 <code style="color:var(--accent)">PROD_CLUSTER_TOKEN</code> — ServiceAccount bearer token<br>
-                                <span style="color:var(--text2);margin-left:16px">Created with: <code>oc create token release-readiness-reader -n &lt;namespace&gt;</code></span><br>
+                                <span style="color:var(--text2);margin-left:16px">Use a <strong>long-lived</strong> service-account-token Secret (see <code>manifests/uat-viewer-setup.yaml</code>). ⚠️ <code>oc/kubectl create token</code> tokens expire after 1 hour → HTTP 401.</span><br>
                                 <code style="color:var(--accent)">PROD_NAMESPACE</code> — Target namespace<br>
                                 <br>
                                 <strong style="color:var(--text)">Optional:</strong><br>
@@ -4035,7 +4035,7 @@
                 }).join('');
 
                 const notNominatedCount = svcs.length - nominatedCount;
-                const clusterLabel = d.cluster ? d.cluster.replace('https://', '').split('/')[0] : 'OpenShift';
+                const clusterLabel = d.cluster ? d.cluster.replace('https://', '').split('/')[0] : 'GDC cluster';
                 container.innerHTML = `
                     <div style="display:flex;gap:14px;margin-bottom:14px;flex-wrap:wrap;align-items:center">
                         <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:8px 16px;font-size:12px">
