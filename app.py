@@ -2356,6 +2356,30 @@ def _lookup_workload_version(api_client, name, namespace):
             'helm_version': _extract_helm_version(obj.metadata.labels),
             'kind': kind,
         }, errors
+
+    # Not a workload name — maybe a grouped Helm release of CronJobs/Jobs
+    # (the Nominate list shows those under the release name).
+    if HELM_GROUP_KINDS:
+        try:
+            batch_svcs = []
+            if 'CronJob' in HELM_GROUP_KINDS:
+                batch_svcs += [_cronjob_to_service(cj) for cj in
+                               _k8s_retry(batch_v1.list_namespaced_cron_job, namespace).items]
+            if 'Job' in HELM_GROUP_KINDS:
+                batch_svcs += [_job_to_service(j) for j in
+                               _k8s_retry(batch_v1.list_namespaced_job, namespace).items if _is_standalone_job(j)]
+            for g in _group_helm_workloads(batch_svcs):
+                if g.get('workloads') and name in (g['helm_release'], f"{g['helm_release']}-jobs"):
+                    return {
+                        'image': g['image'],
+                        'image_tag': g['image_tag'],
+                        'helm_version': g['helm_version'],
+                        'kind': g['kind'],
+                        'workloads': g['workloads'],
+                        'helm_release': g['helm_release'],
+                    }, errors
+        except client.exceptions.ApiException as e:
+            errors.append(f'Helm release lookup: HTTP {e.status} {e.reason}')
     return None, errors
 
 
@@ -2580,6 +2604,7 @@ def _cronjob_to_service(cj):
     return {
         'name': cj.metadata.name,
         'kind': 'CronJob',
+        'helm_release': _helm_release_of(cj.metadata),
         'image': image,
         'image_tag': _extract_image_tag(image),
         'helm_version': _extract_helm_version(cj.metadata.labels),
@@ -2613,6 +2638,7 @@ def _job_to_service(j):
     return {
         'name': j.metadata.name,
         'kind': 'Job',
+        'helm_release': _helm_release_of(j.metadata),
         'image': image,
         'image_tag': _extract_image_tag(image),
         'helm_version': _extract_helm_version(j.metadata.labels),
@@ -2628,6 +2654,84 @@ def _job_to_service(j):
 def _is_standalone_job(j):
     """True if the Job is not owned by a CronJob (those are represented by the CronJob)."""
     return not any(ref.kind == 'CronJob' for ref in (j.metadata.owner_references or []))
+
+
+# ── Helm-release grouping of batch workloads ──────────────────────────────────
+# One Helm chart often renders several CronJobs/Jobs from a single job.yaml
+# (same image, same chart version). Listing each one separately clutters the
+# Nominate dropdown, so workloads of these kinds that share the same Helm
+# release + image + chart version are shown as ONE entry named after the release.
+#   HELM_GROUP_KINDS=CronJob,Job (default) — set to "" to disable grouping.
+HELM_GROUP_KINDS = {k.strip() for k in os.getenv('HELM_GROUP_KINDS', 'CronJob,Job').split(',') if k.strip()}
+_ROLLOUT_SEVERITY = {'failed': 0, 'degraded': 1, 'rolling': 2, 'suspended': 3, 'scaling': 3, 'running': 4}
+
+
+def _helm_release_of(metadata):
+    """Helm release a resource belongs to (Helm 3 annotation, then common labels)."""
+    if metadata is None:
+        return None
+    ann = getattr(metadata, 'annotations', None) or {}
+    labels = getattr(metadata, 'labels', None) or {}
+    return (ann.get('meta.helm.sh/release-name') or labels.get('app.kubernetes.io/instance')
+            or labels.get('release') or None)
+
+
+def _group_helm_workloads(services):
+    """Collapse CronJobs/Jobs of the same Helm release (same image + chart version)
+    into one entry. Other workloads are returned unchanged, order preserved."""
+    if not HELM_GROUP_KINDS:
+        return services
+    buckets = {}
+    for s in services:
+        rel = s.get('helm_release')
+        if rel and s.get('kind') in HELM_GROUP_KINDS and not s.get('workloads'):
+            buckets.setdefault((rel, s.get('image'), s.get('helm_version')), []).append(s)
+    groups = {k: v for k, v in buckets.items() if len(v) >= 2}
+    if not groups:
+        return services
+    other_names = {s['name'] for s in services
+                   if not any(s in members for members in groups.values())}
+    out, emitted = [], set()
+    for s in services:
+        key = (s.get('helm_release'), s.get('image'), s.get('helm_version'))
+        members = groups.get(key)
+        if not members or s not in members:
+            out.append(s)
+            continue
+        if key in emitted:
+            continue
+        emitted.add(key)
+        rel = key[0]
+        kinds = {m['kind'] for m in members}
+        kind = kinds.pop() if len(kinds) == 1 else 'CronJob'
+        worst = min(members, key=lambda m: _ROLLOUT_SEVERITY.get(m.get('rollout_status'), 4))
+        names = sorted(m['name'] for m in members)
+        unhealthy = [f"{m['name']}: {m.get('rollout_detail', '')}" for m in members
+                     if m.get('rollout_status') != 'running']
+        detail = f"{len(members)} {kind}s in Helm release '{rel}': {', '.join(names)}"
+        if unhealthy:
+            detail += ' — ' + '; '.join(unhealthy)
+        out.append({
+            **members[0],
+            'name': rel if rel not in other_names else f'{rel}-jobs',
+            'kind': kind,
+            'workloads': names,
+            'group_size': len(members),
+            'replicas': sum(m.get('replicas') or 0 for m in members),
+            'desired_replicas': sum(m.get('desired_replicas') or 0 for m in members),
+            'available': all(m.get('available') for m in members),
+            'rollout_status': worst.get('rollout_status', 'running'),
+            'rollout_detail': detail,
+            'created': min((m.get('created') or '') for m in members) or None,
+        })
+    return out
+
+
+def _workload_target(svc_name, svc_data):
+    """(kind, workload_name) to read for a board entry — for a grouped Helm release,
+    the first member workload (all members share the same image)."""
+    members = (svc_data or {}).get('workloads') or []
+    return (svc_data or {}).get('kind', 'Deployment'), (members[0] if members else svc_name)
 
 
 # ── Custom components (non-K8s: Spark/PySpark on Linux servers) ───────────────
@@ -3418,6 +3522,7 @@ def list_services():
         return jsonify({'error': str(e)}), 500
 
     print(f'[services] Total: {len(services)} services, {len(errors)} errors')
+    services = _group_helm_workloads(services)  # one entry per Helm release for CronJobs/Jobs
     result = {'services': services, 'namespace': namespace, 'count': len(services)}
     if errors:
         result['error'] = ' | '.join(errors)
@@ -4117,7 +4222,7 @@ def _list_services_from_api(api_client, namespace, log_prefix='[remote]'):
     except Exception as e:
         print(f"{log_prefix} Jobs error: {e}")
 
-    return services
+    return _group_helm_workloads(services)
 
 
 @app.route('/api/prod/services')
@@ -4530,6 +4635,7 @@ def nominate_service():
     image_tag = resolved['image_tag']
     helm_version = resolved['helm_version']
     kind = resolved['kind']
+    workloads = resolved.get('workloads')        # grouped Helm release → member workloads
 
     # ── 3. Read-modify-write under the board lock ──
     with _board_lock():
@@ -4550,6 +4656,10 @@ def nominate_service():
             existing['image_tag'] = image_tag
             existing['helm_version'] = helm_version
             existing['kind'] = kind
+            if workloads:
+                existing['workloads'] = workloads
+            else:
+                existing.pop('workloads', None)
             existing['is_custom'] = is_custom
             existing['notes'] = notes
             existing['jira_ids'] = jira_ids or existing.get('jira_ids', '')
@@ -4589,6 +4699,7 @@ def nominate_service():
             svc_record = {
                 'name': service_name,
                 'kind': kind,
+                **({'workloads': workloads} if workloads else {}),
                 'is_custom': is_custom,
                 'image': image,
                 'image_tag': image_tag,
@@ -5068,31 +5179,31 @@ def check_drift():
 
     for svc_name, svc_data in board.get('services', {}).items():
         nominated_tag = svc_data.get('image_tag', '')
-        kind = svc_data.get('kind', 'Deployment')
+        kind, target = _workload_target(svc_name, svc_data)
         live_tag = ''
         live_image = ''
 
         try:
             if kind == 'Deployment':
-                d = _k8s_retry(apps_v1.read_namespaced_deployment, svc_name, namespace)
+                d = _k8s_retry(apps_v1.read_namespaced_deployment, target, namespace)
                 containers = d.spec.template.spec.containers or []
                 live_image = containers[0].image if containers else ''
             elif kind == 'StatefulSet':
-                s = _k8s_retry(apps_v1.read_namespaced_stateful_set, svc_name, namespace)
+                s = _k8s_retry(apps_v1.read_namespaced_stateful_set, target, namespace)
                 containers = s.spec.template.spec.containers or []
                 live_image = containers[0].image if containers else ''
             elif kind == 'DaemonSet':
-                ds = _k8s_retry(apps_v1.read_namespaced_daemon_set, svc_name, namespace)
+                ds = _k8s_retry(apps_v1.read_namespaced_daemon_set, target, namespace)
                 containers = ds.spec.template.spec.containers or []
                 live_image = containers[0].image if containers else ''
             elif kind == 'CronJob':
                 batch_v1 = client.BatchV1Api(api_client=apps_v1.api_client)
-                cj = _k8s_retry(batch_v1.read_namespaced_cron_job, svc_name, namespace)
+                cj = _k8s_retry(batch_v1.read_namespaced_cron_job, target, namespace)
                 containers = cj.spec.job_template.spec.template.spec.containers or []
                 live_image = containers[0].image if containers else ''
             elif kind == 'Job':
                 batch_v1 = client.BatchV1Api(api_client=apps_v1.api_client)
-                j = _k8s_retry(batch_v1.read_namespaced_job, svc_name, namespace)
+                j = _k8s_retry(batch_v1.read_namespaced_job, target, namespace)
                 containers = j.spec.template.spec.containers or []
                 live_image = containers[0].image if containers else ''
             live_tag = _extract_image_tag(live_image)
@@ -5185,25 +5296,25 @@ def ai_release_readiness():
 
         # Check for probes
         try:
-            svc_kind = svc_data.get('kind', 'Deployment')
+            svc_kind, target = _workload_target(svc_name, svc_data)
             apps_v1 = client.AppsV1Api(api_client=_local_api_client)
             containers_spec = []
             if svc_kind == 'Deployment':
-                d = _k8s_retry(apps_v1.read_namespaced_deployment, svc_name, namespace)
+                d = _k8s_retry(apps_v1.read_namespaced_deployment, target, namespace)
                 containers_spec = d.spec.template.spec.containers or []
             elif svc_kind == 'StatefulSet':
-                s = _k8s_retry(apps_v1.read_namespaced_stateful_set, svc_name, namespace)
+                s = _k8s_retry(apps_v1.read_namespaced_stateful_set, target, namespace)
                 containers_spec = s.spec.template.spec.containers or []
             elif svc_kind == 'DaemonSet':
-                ds = _k8s_retry(apps_v1.read_namespaced_daemon_set, svc_name, namespace)
+                ds = _k8s_retry(apps_v1.read_namespaced_daemon_set, target, namespace)
                 containers_spec = ds.spec.template.spec.containers or []
             elif svc_kind == 'CronJob':
                 batch_v1 = client.BatchV1Api(api_client=_local_api_client)
-                cj = _k8s_retry(batch_v1.read_namespaced_cron_job, svc_name, namespace)
+                cj = _k8s_retry(batch_v1.read_namespaced_cron_job, target, namespace)
                 containers_spec = cj.spec.job_template.spec.template.spec.containers or []
             elif svc_kind == 'Job':
                 batch_v1 = client.BatchV1Api(api_client=_local_api_client)
-                j = _k8s_retry(batch_v1.read_namespaced_job, svc_name, namespace)
+                j = _k8s_retry(batch_v1.read_namespaced_job, target, namespace)
                 containers_spec = j.spec.template.spec.containers or []
             for c in containers_spec:
                 has_readiness = 'yes' if c.readiness_probe else 'MISSING'
@@ -7712,29 +7823,29 @@ def _tool_check_drift() -> str:
 
         for svc_name, svc_data in board['services'].items():
             nominated_tag = svc_data.get('image_tag', '')
-            kind = svc_data.get('kind', 'Deployment')
+            kind, target = _workload_target(svc_name, svc_data)
             live_tag = ''
             try:
                 if kind == 'Deployment':
-                    d = _k8s_retry(apps_v1.read_namespaced_deployment, svc_name, namespace)
+                    d = _k8s_retry(apps_v1.read_namespaced_deployment, target, namespace)
                     containers = d.spec.template.spec.containers or []
                     live_tag = _extract_image_tag(containers[0].image) if containers else '?'
                 elif kind == 'StatefulSet':
-                    s = _k8s_retry(apps_v1.read_namespaced_stateful_set, svc_name, namespace)
+                    s = _k8s_retry(apps_v1.read_namespaced_stateful_set, target, namespace)
                     containers = s.spec.template.spec.containers or []
                     live_tag = _extract_image_tag(containers[0].image) if containers else '?'
                 elif kind == 'DaemonSet':
-                    ds = _k8s_retry(apps_v1.read_namespaced_daemon_set, svc_name, namespace)
+                    ds = _k8s_retry(apps_v1.read_namespaced_daemon_set, target, namespace)
                     containers = ds.spec.template.spec.containers or []
                     live_tag = _extract_image_tag(containers[0].image) if containers else '?'
                 elif kind == 'CronJob':
                     batch_v1 = client.BatchV1Api(api_client=apps_v1.api_client)
-                    cj = _k8s_retry(batch_v1.read_namespaced_cron_job, svc_name, namespace)
+                    cj = _k8s_retry(batch_v1.read_namespaced_cron_job, target, namespace)
                     containers = cj.spec.job_template.spec.template.spec.containers or []
                     live_tag = _extract_image_tag(containers[0].image) if containers else '?'
                 elif kind == 'Job':
                     batch_v1 = client.BatchV1Api(api_client=apps_v1.api_client)
-                    j = _k8s_retry(batch_v1.read_namespaced_job, svc_name, namespace)
+                    j = _k8s_retry(batch_v1.read_namespaced_job, target, namespace)
                     containers = j.spec.template.spec.containers or []
                     live_tag = _extract_image_tag(containers[0].image) if containers else '?'
             except Exception:

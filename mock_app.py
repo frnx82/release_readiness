@@ -59,12 +59,48 @@ MOCK_SERVICES = [
     # Simulate a rolling deployment (new version being deployed)
     {"name":"data-processor","kind":"Deployment","image":"registry.example.com/processor:v2.1.0","image_tag":"v2.1.0","helm_version":"processor-chart-0.3.0","replicas":1,"desired_replicas":2,"updated_replicas":1,"available_replicas":1,"unavailable_replicas":1,"available":False,"rollout_status":"rolling","rollout_detail":"Rolling update: 1/2 updated, 1/2 ready"},
     # CronJob
-    {"name":"nightly-report-job","kind":"CronJob","image":"registry.example.com/report-gen:v1.0.2","image_tag":"v1.0.2","helm_version":"report-job-0.1.0","replicas":1,"desired_replicas":1,"available":True,"rollout_status":"running","rollout_detail":"Active (not suspended)"},
+    # CronJobs — 3 jobs rendered by ONE Helm chart (release "report-jobs", same image + chart)
+    {"name":"report-daily","kind":"CronJob","helm_release":"report-jobs","image":"registry.example.com/report-gen:v1.0.2","image_tag":"v1.0.2","helm_version":"report-jobs-0.1.0","replicas":1,"desired_replicas":1,"available":True,"rollout_status":"running","rollout_detail":"Scheduled: 0 2 * * *"},
+    {"name":"report-weekly","kind":"CronJob","helm_release":"report-jobs","image":"registry.example.com/report-gen:v1.0.2","image_tag":"v1.0.2","helm_version":"report-jobs-0.1.0","replicas":1,"desired_replicas":1,"available":True,"rollout_status":"running","rollout_detail":"Scheduled: 0 3 * * 0"},
+    {"name":"report-monthly","kind":"CronJob","helm_release":"report-jobs","image":"registry.example.com/report-gen:v1.0.2","image_tag":"v1.0.2","helm_version":"report-jobs-0.1.0","replicas":1,"desired_replicas":1,"available":True,"rollout_status":"running","rollout_detail":"Scheduled: 0 4 1 * *"},
     # Standalone Job
     {"name":"db-migration-v42","kind":"Job","image":"registry.example.com/migrations:v42.0.0","image_tag":"v42.0.0","helm_version":None,"replicas":1,"desired_replicas":1,"available":True,"rollout_status":"running","rollout_detail":"1/1 succeeded"},
 ]
 
-MOCK_SERVICE_MAP = {s['name']: s for s in MOCK_SERVICES}
+_MOCK_SEVERITY = {'failed': 0, 'degraded': 1, 'rolling': 2, 'suspended': 3, 'scaling': 3, 'running': 4}
+
+
+def _mock_group_helm(services):
+    """Same rule as app.py: CronJobs/Jobs of one Helm release with the same image +
+    chart version are shown as ONE entry named after the release."""
+    kinds = {k.strip() for k in os.environ.get('HELM_GROUP_KINDS', 'CronJob,Job').split(',') if k.strip()}
+    buckets = {}
+    for s in services:
+        if s.get('helm_release') and s.get('kind') in kinds and not s.get('workloads'):
+            buckets.setdefault((s['helm_release'], s.get('image'), s.get('helm_version')), []).append(s)
+    groups = {k: v for k, v in buckets.items() if len(v) >= 2}
+    out, done = [], set()
+    for s in services:
+        key = (s.get('helm_release'), s.get('image'), s.get('helm_version'))
+        if key not in groups:
+            out.append(s)
+            continue
+        if key in done:
+            continue
+        done.add(key)
+        members = groups[key]
+        names = sorted(m['name'] for m in members)
+        worst = min(members, key=lambda m: _MOCK_SEVERITY.get(m.get('rollout_status'), 4))
+        out.append({**members[0], 'name': key[0], 'workloads': names, 'group_size': len(members),
+                    'replicas': sum(m.get('replicas', 0) for m in members),
+                    'desired_replicas': sum(m.get('desired_replicas', 0) for m in members),
+                    'available': all(m.get('available') for m in members),
+                    'rollout_status': worst.get('rollout_status', 'running'),
+                    'rollout_detail': f"{len(members)} {members[0]['kind']}s in Helm release '{key[0]}': {', '.join(names)}"})
+    return out
+
+
+MOCK_SERVICE_MAP = {s['name']: s for s in MOCK_SERVICES + _mock_group_helm(MOCK_SERVICES)}
 
 # ── Custom components (non-K8s: Spark/PySpark on Linux servers) ───────────────
 MOCK_CUSTOM_COMPONENTS = [
@@ -253,7 +289,8 @@ def auth_status():
 
 @app.route('/api/services')
 def list_services():
-    return jsonify({'services': MOCK_SERVICES, 'namespace': 'mock-namespace', 'count': len(MOCK_SERVICES)})
+    services = _mock_group_helm(MOCK_SERVICES)
+    return jsonify({'services': services, 'namespace': 'mock-namespace', 'count': len(services)})
 
 @app.route('/api/prod/services')
 def list_prod_services():
@@ -278,6 +315,7 @@ def list_prod_services():
                 prod_svc['image_tag'] = 'v' + '.'.join(parts)
                 prod_svc['image'] = svc['image'].rsplit(':', 1)[0] + ':' + prod_svc['image_tag']
         prod_services.append(prod_svc)
+    prod_services = _mock_group_helm(prod_services)
     return jsonify({
         'services': prod_services,
         'namespace': prod_ns,
@@ -313,6 +351,7 @@ def list_preprod_services():
         "helm_version": "feature-flags-chart-0.1.0", "replicas": 1, "desired_replicas": 1,
         "updated_replicas": 1, "available_replicas": 1, "unavailable_replicas": 0, "available": True,
         "rollout_status": "running", "rollout_detail": "1/1 ready"})
+    services = _mock_group_helm(services)
     return jsonify({
         'services': services,
         'namespace': preprod_ns,
@@ -457,6 +496,7 @@ def nominate():
         tag = svc.get('image_tag', 'unknown')
         helm = svc.get('helm_version')
         kind = svc.get('kind', 'Deployment')
+    workloads = None if is_custom else svc.get('workloads')   # grouped Helm release members
 
     existing = board['services'].get(name)
     action_prefix = 'exception-' if is_exception else ''
@@ -479,6 +519,7 @@ def nominate():
     else:
         svc_entry = {
             'name': name, 'kind': kind, 'is_custom': is_custom,
+            **({'workloads': workloads} if workloads else {}),
             'image': image, 'image_tag': tag, 'helm_version': helm,
             'nominated_by': by, 'nominated_at': now, 'updated_at': now, 'updated_by': by,
             'notes': notes, 'jira_ids': jira_ids, 'readiness': None, 'readiness_details': None,

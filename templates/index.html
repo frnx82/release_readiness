@@ -3182,6 +3182,13 @@
             ).join('') : '<div style="font-size:12px;color:var(--text2)">No activity yet</div>';
         }
 
+        function _helmGroupNote(s) {
+            /** Sub-line for a grouped Helm release (several CronJobs/Jobs shown as one entry). */
+            if (!s || !s.workloads || !s.workloads.length) return '';
+            const esc = v => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+            return `<div style="font-size:10px;color:var(--text2);font-weight:400;margin-top:2px" title="${esc(s.workloads.join(', '))}">⎈ ${s.workloads.length} ${esc(s.kind)}s: ${esc(s.workloads.join(', '))}</div>`;
+        }
+
         function renderServiceDropdown() {
             const sel = document.getElementById('service-select');
             const nominated = _board ? Object.keys(_board.services || {}) : [];
@@ -3202,7 +3209,7 @@
                             driftTag += ` ⬆ UAT updated`;
                         }
                     }
-                    return `<option value="${s.name}" ${already ? 'style="color:#f59e0b"' : ''}>${s.name} (${s.image_tag})${already ? ' ★ nominated' + driftTag : ''}</option>`;
+                    return `<option value="${s.name}" ${already ? 'style="color:#f59e0b"' : ''}>${s.name} (${s.image_tag})${s.group_size ? ` · ${s.group_size} ${s.kind}s` : ''}${already ? ' ★ nominated' + driftTag : ''}</option>`;
                 }).join('');
             sel.onchange = function () {
                 const s = _serviceMap[this.value];
@@ -4023,7 +4030,7 @@
                     }
 
                     return `<tr style="${!isNominated ? 'background:rgba(239,68,68,.03)' : ''}">
-                        <td style="font-weight:600">${s.name}</td>
+                        <td style="font-weight:600">${s.name}${_helmGroupNote(s)}</td>
                         <td><span class="type-badge">${s.kind}</span></td>
                         <td style="font-family:monospace;font-size:11px;color:var(--text2);max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${s.image}">${s.image}</td>
                         <td><span class="card-tag" style="font-size:11px">${s.image_tag || '?'}</span></td>
@@ -4135,7 +4142,7 @@
             // Show inline table
             const output = document.getElementById('prod-not-nominated-output');
             const tableRows = _lastProdNotNominated.map(s => `<tr>
-                <td style="font-weight:600">${s.name}</td>
+                <td style="font-weight:600">${s.name}${_helmGroupNote(s)}</td>
                 <td><span class="type-badge">${s.kind}</span></td>
                 <td style="font-family:monospace;font-size:11px">${s.image}</td>
                 <td><span class="card-tag" style="font-size:11px">${s.image_tag || '?'}</span></td>
@@ -4492,7 +4499,7 @@
                     : '<span style="color:var(--text2)">—</span>';
 
                 return `<tr>
-                    <td style="font-weight:600">${_ppEsc(s.name)}</td>
+                    <td style="font-weight:600">${_ppEsc(s.name)}${_helmGroupNote(s)}</td>
                     <td><span class="type-badge">${_ppEsc(s.kind)}</span></td>
                     <td style="font-family:monospace;font-size:11px;color:var(--text2);max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${_ppEsc(s.image)}">${_ppEsc(s.image)}</td>
                     <td><span class="card-tag" style="font-size:11px">${_ppEsc(s.image_tag || '?')}</span>${prodBadge}</td>
@@ -4719,7 +4726,7 @@
                 }
 
                 return `<tr>
-                    <td style="font-weight:600">${s.name}</td>
+                    <td style="font-weight:600">${s.name}${_helmGroupNote(s)}</td>
                     <td><span class="type-badge">${s.kind}</span></td>
                     <td style="font-family:monospace;font-size:11px;color:var(--text2);max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${s.image}">${s.image}</td>
                     <td><span class="card-tag" style="font-size:11px">${s.image_tag || '?'}</span>${prodBadgeHtml}</td>

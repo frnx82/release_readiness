@@ -1168,6 +1168,118 @@ class RemoteTokenTests(unittest.TestCase):
 
 
 # ════════════════════════════════════════════════════════════════════════════
+def fake_helm_cronjob(name, release, image='reg/team/report-gen:v1.0.2', chart='report-jobs-0.1.0'):
+    cj = fake_cronjob(name)
+    cj.metadata.labels = {'helm.sh/chart': chart, 'app.kubernetes.io/instance': release}
+    cj.metadata.annotations = {'meta.helm.sh/release-name': release}
+    cj.spec.job_template.spec.template.spec.containers = [_container(image)]
+    return cj
+
+
+class HelmGroupingTests(unittest.TestCase):
+    """Several CronJobs/Jobs rendered by ONE Helm chart → one entry (release name)."""
+
+    def setUp(self):
+        shutil.rmtree(rr.BOARD_DATA_DIR, ignore_errors=True)
+        os.makedirs(rr.BOARD_DATA_DIR, exist_ok=True)
+        rr._cache.clear()
+        self.client = rr.app.test_client()
+        future = (datetime.datetime.utcnow() + datetime.timedelta(days=1)).isoformat()
+        self._cut = mock.patch.object(rr, '_effective_cutoff', return_value=future)
+        self._cut.start()
+        rr._write_board(rr._new_board())
+        self.jobs = [fake_helm_cronjob(n, 'report-jobs') for n in ('report-daily', 'report-weekly', 'report-monthly')]
+
+    def tearDown(self):
+        self._cut.stop()
+        rr._cache.clear()
+
+    def test_release_detection(self):
+        md = NS(annotations={'meta.helm.sh/release-name': 'rel-a'}, labels={'app.kubernetes.io/instance': 'x'})
+        self.assertEqual(rr._helm_release_of(md), 'rel-a')                      # annotation wins
+        self.assertEqual(rr._helm_release_of(NS(labels={'app.kubernetes.io/instance': 'rel-b'})), 'rel-b')
+        self.assertIsNone(rr._helm_release_of(NS(labels={})))
+
+    def test_three_cronjobs_same_chart_become_one(self):
+        svcs = [rr._cronjob_to_service(cj) for cj in self.jobs]
+        out = rr._group_helm_workloads(svcs + [{'name': 'api', 'kind': 'Deployment'}])
+        self.assertEqual([s['name'] for s in out], ['report-jobs', 'api'])
+        g = out[0]
+        self.assertEqual(g['kind'], 'CronJob')
+        self.assertEqual(g['group_size'], 3)
+        self.assertEqual(g['workloads'], ['report-daily', 'report-monthly', 'report-weekly'])
+        self.assertEqual((g['image_tag'], g['helm_version']), ('v1.0.2', 'report-jobs-0.1.0'))
+
+    def test_different_image_not_merged(self):
+        svcs = [rr._cronjob_to_service(cj) for cj in self.jobs[:2]]
+        svcs.append(rr._cronjob_to_service(fake_helm_cronjob('report-adhoc', 'report-jobs',
+                                                              image='reg/team/other:v9')))
+        out = rr._group_helm_workloads(svcs)
+        self.assertEqual(sorted(s['name'] for s in out), ['report-adhoc', 'report-jobs'])
+
+    def test_single_job_and_no_release_unchanged(self):
+        one = [rr._cronjob_to_service(self.jobs[0]), rr._cronjob_to_service(fake_cronjob('plain'))]
+        self.assertEqual([s['name'] for s in rr._group_helm_workloads(one)], ['report-daily', 'plain'])
+
+    def test_name_clash_with_deployment(self):
+        svcs = [rr._cronjob_to_service(cj) for cj in self.jobs] + [{'name': 'report-jobs', 'kind': 'Deployment'}]
+        names = [s['name'] for s in rr._group_helm_workloads(svcs)]
+        self.assertIn('report-jobs-jobs', names)
+        self.assertIn('report-jobs', names)
+
+    def test_grouping_can_be_disabled(self):
+        svcs = [rr._cronjob_to_service(cj) for cj in self.jobs]
+        with mock.patch.object(rr, 'HELM_GROUP_KINDS', set()):
+            self.assertEqual(len(rr._group_helm_workloads(svcs)), 3)
+
+    def _k8s(self):
+        apps, batch = mock.MagicMock(), mock.MagicMock()
+        for m in ('list_namespaced_deployment', 'list_namespaced_stateful_set', 'list_namespaced_daemon_set'):
+            getattr(apps, m).return_value = NS(items=[])
+        for m in ('read_namespaced_deployment', 'read_namespaced_stateful_set', 'read_namespaced_daemon_set'):
+            getattr(apps, m).side_effect = rr.client.exceptions.ApiException(status=404)
+        batch.list_namespaced_cron_job.return_value = NS(items=self.jobs)
+        batch.list_namespaced_job.return_value = NS(items=[])
+        batch.read_namespaced_job.side_effect = rr.client.exceptions.ApiException(status=404)
+        by_name = {cj.metadata.name: cj for cj in self.jobs}
+
+        def read_cj(name, ns):
+            if name in by_name:
+                return by_name[name]
+            raise rr.client.exceptions.ApiException(status=404)
+        batch.read_namespaced_cron_job.side_effect = read_cj
+        return apps, batch
+
+    def test_nominate_dropdown_and_nomination_of_group(self):
+        apps, batch = self._k8s()
+        with mock.patch.object(rr.client, 'AppsV1Api', return_value=apps), \
+             mock.patch.object(rr.client, 'BatchV1Api', return_value=batch), \
+             mock.patch.object(rr, '_cache_get', return_value=None), mock.patch.object(rr, '_cache_set'):
+            svcs = self.client.get('/api/services?namespace=uat-ns').get_json()['services']
+            self.assertEqual([s['name'] for s in svcs if s['kind'] == 'CronJob'], ['report-jobs'])
+            r = self.client.post('/api/release/nominate', json={'service_name': 'report-jobs', 'nominated_by': 'u'})
+            self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+            rec = rr._read_board()['services']['report-jobs']
+            self.assertEqual((rec['kind'], rec['image_tag']), ('CronJob', 'v1.0.2'))
+            self.assertEqual(rec['workloads'], ['report-daily', 'report-monthly', 'report-weekly'])
+            # Drift reads a real member CronJob, not the (non-existent) release name
+            d = self.client.get('/api/release/drift?namespace=uat-ns').get_json()
+        item = [i for i in d['drift_items'] if i['service'] == 'report-jobs'][0]
+        self.assertEqual(item['drift_status'], 'match')
+        self.assertEqual(batch.read_namespaced_cron_job.call_args[0][0], 'report-daily')
+
+    def test_version_yaml_has_single_app_for_group(self):
+        b = rr._read_board()
+        b['services']['report-jobs'] = {'name': 'report-jobs', 'kind': 'CronJob',
+                                        'image': 'reg/team/report-gen:v1.0.2', 'image_tag': 'v1.0.2',
+                                        'helm_version': 'report-jobs-0.1.0',
+                                        'workloads': ['report-daily', 'report-monthly', 'report-weekly']}
+        rr._write_board(b)
+        apps = rr._build_apps_manifest(b, [])[0]
+        self.assertEqual(apps, {'report-gen': {'image_version': 'v1.0.2', 'helm_version': '0.1.0'}})
+
+
+# ════════════════════════════════════════════════════════════════════════════
 class AppsExportTests(unittest.TestCase):
     def setUp(self):
         shutil.rmtree(rr.BOARD_DATA_DIR, ignore_errors=True)
