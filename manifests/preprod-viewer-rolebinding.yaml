@@ -45,3 +45,47 @@ roleRef:
   kind: ClusterRole
   name: view                    # Built-in read-only role (no create/update/delete/exec)
   apiGroup: rbac.authorization.k8s.io
+
+---
+
+# 4. Read access to config-only Helm charts (Istio + cert-manager objects).
+#    The built-in "view" ClusterRole does not always include these CRDs, so they
+#    are granted explicitly (read-only). Lets the app list charts that have no
+#    Deployment (Gateway / VirtualService / AuthorizationPolicy / Certificate).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: release-readiness-config-viewer
+  namespace: PREPROD_NAMESPACE
+  labels:
+    app: release-readiness
+    managed-by: release-readiness
+rules:
+  - apiGroups: ["networking.istio.io"]
+    resources: ["gateways", "virtualservices"]
+    verbs: ["get", "list"]
+  - apiGroups: ["security.istio.io"]
+    resources: ["authorizationpolicies"]
+    verbs: ["get", "list"]
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates"]
+    verbs: ["get", "list"]
+
+---
+
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: release-readiness-config-viewer
+  namespace: PREPROD_NAMESPACE
+  labels:
+    app: release-readiness
+    managed-by: release-readiness
+subjects:
+  - kind: ServiceAccount
+    name: VIEWER_SERVICE_ACCOUNT
+    namespace: VIEWER_SA_NAMESPACE
+roleRef:
+  kind: Role
+  name: release-readiness-config-viewer
+  apiGroup: rbac.authorization.k8s.io

@@ -157,6 +157,11 @@ spec:
           value: "redis,jaeger,httpd,prometheus,python"
         - name: VERSION_YAML_EXCLUDE_KINDS
           value: "Deployment,StatefulSet"
+        # Config-only Helm charts (no Deployment/image) are discovered from these objects'
+        # Helm labels and listed as kind "HelmChart" (version.yaml: helm_version only).
+        # Format: group/version/plural:Kind,...   "" disables discovery.
+        - name: CONFIG_CHART_RESOURCES
+          value: "networking.istio.io/v1beta1/gateways:Gateway,networking.istio.io/v1beta1/virtualservices:VirtualService,security.istio.io/v1beta1/authorizationpolicies:AuthorizationPolicy,cert-manager.io/v1/certificates:Certificate"
         - name: QA_TEST_REPO
           value: "org/e2e-app-repo"                            # ← Repo with E2E test pipeline workflows
         - name: QA_TEST_SMOKE_WORKFLOW
@@ -570,8 +575,25 @@ metadata:
 rules:
 # Read workloads — needed for service discovery, UAT Env tab, AI Readiness
 - apiGroups: ["apps"]
-  resources: ["deployments", "statefulsets", "replicasets"]
+  resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
   verbs: ["get", "list", "watch"]
+
+# Read CronJobs / Jobs — listed and nominated like other workloads
+- apiGroups: ["batch"]
+  resources: ["cronjobs", "jobs"]
+  verbs: ["get", "list", "watch"]
+
+# Read config-only Helm charts (Istio + cert-manager objects) — listed as "HelmChart"
+# entries so charts without a Deployment can be nominated (CONFIG_CHART_RESOURCES)
+- apiGroups: ["networking.istio.io"]
+  resources: ["gateways", "virtualservices"]
+  verbs: ["get", "list"]
+- apiGroups: ["security.istio.io"]
+  resources: ["authorizationpolicies"]
+  verbs: ["get", "list"]
+- apiGroups: ["cert-manager.io"]
+  resources: ["certificates"]
+  verbs: ["get", "list"]
 
 # Read pods & events — needed for AI Readiness health checks
 - apiGroups: [""]

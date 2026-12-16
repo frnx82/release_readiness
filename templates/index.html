@@ -3184,8 +3184,12 @@
 
         function _helmGroupNote(s) {
             /** Sub-line for a grouped Helm release (several CronJobs/Jobs shown as one entry). */
-            if (!s || !s.workloads || !s.workloads.length) return '';
             const esc = v => String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+            if (s && s.kind === 'HelmChart' && s.resources && s.resources.length) {
+                // Config-only chart (no image) — show its objects
+                return `<div style="font-size:10px;color:var(--text2);font-weight:400;margin-top:2px" title="${esc(s.resources.join(', '))}">⎈ Helm chart (no image): ${esc(s.resources.join(', '))}</div>`;
+            }
+            if (!s || !s.workloads || !s.workloads.length) return '';
             return `<div style="font-size:10px;color:var(--text2);font-weight:400;margin-top:2px" title="${esc(s.workloads.join(', '))}">⎈ ${s.workloads.length} ${esc(s.kind)}s: ${esc(s.workloads.join(', '))}</div>`;
         }
 
@@ -3209,7 +3213,7 @@
                             driftTag += ` ⬆ UAT updated`;
                         }
                     }
-                    return `<option value="${s.name}" ${already ? 'style="color:#f59e0b"' : ''}>${s.name} (${s.image_tag})${s.group_size ? ` · ${s.group_size} ${s.kind}s` : ''}${already ? ' ★ nominated' + driftTag : ''}</option>`;
+                    return `<option value="${s.name}" ${already ? 'style="color:#f59e0b"' : ''}>${s.name} (${s.image_tag || 'version unknown'})${s.group_size ? ` · ${s.group_size} ${s.kind}s` : ''}${s.kind === 'HelmChart' ? ' · Helm chart' : ''}${already ? ' ★ nominated' + driftTag : ''}</option>`;
                 }).join('');
             sel.onchange = function () {
                 const s = _serviceMap[this.value];

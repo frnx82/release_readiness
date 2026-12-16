@@ -442,7 +442,7 @@ class NominationTests(unittest.TestCase):
         p1, p2 = _k8s_mocks(error=ConnectionError('Max retries exceeded'))
         with p1, p2:
             r = self._nominate('api', notes='retry')
-        self.assertEqual(r.status_code, 502)
+        self.assertEqual(r.status_code, 424)
         self.assertEqual(rr._read_board()['services']['api']['image_tag'], 'v2.4.1')
 
     def test_custom_component_requires_version(self):
@@ -1328,6 +1328,180 @@ class VersionYamlExcludeTests(unittest.TestCase):
             built = rr._build_e2e_apps({'services': {}})
         self.assertNotIn('redis', built['yaml'])
         self.assertEqual(len(built['excluded']), 5)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+def _cfg_obj(kind, name, release, chart='edge-gateway-1.4.0', ready=True, argo=False):
+    labels = {'app.kubernetes.io/instance': release}
+    if chart:
+        labels['helm.sh/chart'] = chart
+    md = {'name': name, 'labels': labels}
+    if not argo:
+        md['annotations'] = {'meta.helm.sh/release-name': release}
+    obj = {'kind': kind, 'metadata': md}
+    if kind == 'Certificate':
+        obj['status'] = {'conditions': [{'type': 'Ready', 'status': 'True' if ready else 'False'}]}
+    return obj
+
+
+class ConfigOnlyHelmChartTests(unittest.TestCase):
+    """Charts with only Gateway/VirtualService/AuthorizationPolicy/Certificate (no image)."""
+
+    def setUp(self):
+        shutil.rmtree(rr.BOARD_DATA_DIR, ignore_errors=True)
+        os.makedirs(rr.BOARD_DATA_DIR, exist_ok=True)
+        rr._cache.clear()
+        self.client = rr.app.test_client()
+        future = (datetime.datetime.utcnow() + datetime.timedelta(days=1)).isoformat()
+        self._cut = mock.patch.object(rr, '_effective_cutoff', return_value=future)
+        self._cut.start()
+        rr._write_board(rr._new_board())
+        self.objects = {
+            'gateways': [_cfg_obj('Gateway', 'edge-gateway', 'edge-gateway')],
+            'virtualservices': [_cfg_obj('VirtualService', 'edge-gateway', 'edge-gateway'),
+                                _cfg_obj('VirtualService', 'billing-vs', 'billing', chart='billing-chart-0.6.0')],
+            'authorizationpolicies': [_cfg_obj('AuthorizationPolicy', 'edge-gateway-authz', 'edge-gateway')],
+            'certificates': [_cfg_obj('Certificate', 'edge-gateway-tls', 'edge-gateway')],
+        }
+
+    def tearDown(self):
+        self._cut.stop()
+        rr._cache.clear()
+
+    def _custom_api(self, forbidden=()):
+        co = mock.MagicMock()
+
+        def lst(group, version, ns, plural, **kw):
+            if plural in forbidden:
+                raise rr.client.exceptions.ApiException(status=403, reason='Forbidden')
+            return {'items': self.objects.get(plural, [])}
+        co.list_namespaced_custom_object.side_effect = lst
+        return mock.patch.object(rr.client, 'CustomObjectsApi', return_value=co)
+
+    def test_discovers_chart_only_release(self):
+        with self._custom_api():
+            charts = rr._discover_config_charts(None, 'ns', workload_releases={'billing'})
+        self.assertEqual([c['name'] for c in charts], ['edge-gateway'])   # 'billing' has workloads
+        c = charts[0]
+        self.assertEqual((c['kind'], c['image'], c['image_tag'], c['helm_version']),
+                         ('HelmChart', '', '1.4.0', 'edge-gateway-1.4.0'))
+        self.assertEqual(c['resources'], ['AuthorizationPolicy/edge-gateway-authz', 'Certificate/edge-gateway-tls',
+                                          'Gateway/edge-gateway', 'VirtualService/edge-gateway'])
+        self.assertEqual(c['rollout_status'], 'running')
+
+    def test_argo_cd_instance_label_only(self):
+        self.objects = {'gateways': [_cfg_obj('Gateway', 'gw', 'edge-gateway', argo=True)]}
+        with self._custom_api():
+            self.assertEqual(rr._discover_config_charts(None, 'ns')[0]['name'], 'edge-gateway')
+
+    def test_certificate_not_ready_degrades(self):
+        self.objects['certificates'] = [_cfg_obj('Certificate', 'edge-gateway-tls', 'edge-gateway', ready=False)]
+        with self._custom_api():
+            c = rr._discover_config_charts(None, 'ns', {'billing'})[0]
+        self.assertEqual(c['rollout_status'], 'degraded')
+        self.assertIn('not Ready', c['rollout_detail'])
+
+    def test_rbac_or_missing_crd_never_breaks_listing(self):
+        with self._custom_api(forbidden={'certificates', 'authorizationpolicies'}):
+            c = rr._discover_config_charts(None, 'ns', {'billing'})
+        self.assertEqual(c[0]['resources'], ['Gateway/edge-gateway', 'VirtualService/edge-gateway'])
+
+    def test_listed_in_services_and_nominated(self):
+        apps, batch = mock.MagicMock(), mock.MagicMock()
+        for m in ('list_namespaced_deployment', 'list_namespaced_stateful_set', 'list_namespaced_daemon_set'):
+            getattr(apps, m).return_value = NS(items=[])
+        for m in ('read_namespaced_deployment', 'read_namespaced_stateful_set', 'read_namespaced_daemon_set'):
+            getattr(apps, m).side_effect = rr.client.exceptions.ApiException(status=404)
+        batch.list_namespaced_cron_job.return_value = NS(items=[])
+        batch.list_namespaced_job.return_value = NS(items=[])
+        for m in ('read_namespaced_cron_job', 'read_namespaced_job'):
+            getattr(batch, m).side_effect = rr.client.exceptions.ApiException(status=404)
+        with self._custom_api(), \
+             mock.patch.object(rr.client, 'AppsV1Api', return_value=apps), \
+             mock.patch.object(rr.client, 'BatchV1Api', return_value=batch), \
+             mock.patch.object(rr, '_cache_get', return_value=None), mock.patch.object(rr, '_cache_set'):
+            svcs = self.client.get('/api/services?namespace=ns').get_json()['services']
+            self.assertIn('edge-gateway', [s['name'] for s in svcs if s['kind'] == 'HelmChart'])
+            r = self.client.post('/api/release/nominate', json={'service_name': 'edge-gateway', 'nominated_by': 'dev'})
+            self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+            rec = rr._read_board()['services']['edge-gateway']
+            self.assertEqual((rec['kind'], rec['image_tag'], rec['helm_version']),
+                             ('HelmChart', '1.4.0', 'edge-gateway-1.4.0'))
+            self.assertEqual(len(rec['resources']), 4)
+            d = self.client.get('/api/release/drift?namespace=ns').get_json()
+        item = [i for i in d['drift_items'] if i['service'] == 'edge-gateway'][0]
+        self.assertEqual((item['live_tag'], item['drift_status']), ('1.4.0', 'match'))
+
+    def test_version_yaml_helm_version_only(self):
+        board = {'services': {'edge-gateway': {'kind': 'HelmChart', 'image': '', 'image_tag': '1.5.0',
+                                               'helm_version': 'edge-gateway-1.5.0'}}}
+        prod = [{'name': 'edge-gateway', 'kind': 'HelmChart', 'image': '', 'image_tag': '1.4.0',
+                 'helm_version': 'edge-gateway-1.4.0'},
+                {'name': 'other-config', 'kind': 'HelmChart', 'image': '', 'image_tag': '2.0.0',
+                 'helm_version': 'other-config-2.0.0'}]
+        apps = rr._build_apps_manifest(board, prod)[0]
+        self.assertEqual(apps['edge-gateway'], {'image_version': '', 'helm_version': '1.5.0'})   # nominated wins
+        self.assertEqual(apps['other-config'], {'image_version': '', 'helm_version': '2.0.0'})
+        self.assertIn('edge-gateway:\n    image_version: ""\n    helm_version: "1.5.0"', rr._format_apps_yaml(apps))
+
+    def test_custom_component_of_type_helmchart_goes_to_version_yaml(self):
+        # Fallback when labels are missing: CUSTOM_COMPONENTS=edge-gateway:HelmChart:Ingress config
+        board = {'services': {'edge-gateway': {'kind': 'HelmChart', 'is_custom': True, 'image': '',
+                                               'image_tag': '1.6.0', 'helm_version': None},
+                              'spark-etl': {'kind': 'Spark', 'is_custom': True, 'image_tag': '3.1'}}}
+        apps = rr._build_apps_manifest(board, [])[0]
+        self.assertEqual(apps, {'edge-gateway': {'image_version': '', 'helm_version': '1.6.0'}})
+
+    def test_name_clash_keeps_real_release_for_yaml_and_drift(self):
+        # Display name gets '-config' when a workload already uses the release name;
+        # version.yaml key + live lookup must still use the real release name.
+        with self._custom_api():
+            c = rr._discover_config_charts(None, 'ns', {'billing'}, taken_names={'edge-gateway'})[0]
+        self.assertEqual((c['name'], c['helm_release']), ('edge-gateway-config', 'edge-gateway'))
+        board = {'services': {c['name']: {**c, 'image_tag': '1.4.0'}}}
+        self.assertEqual(list(rr._build_apps_manifest(board, [])[0]), ['edge-gateway'])
+        with self._custom_api():
+            self.assertEqual(rr._config_chart_live_version(None, 'ns', c['name'], {'helm_release': 'edge-gateway'}),
+                             '1.4.0')
+
+    def test_mixed_chart_versions_pick_highest_numerically(self):
+        self.objects = {'gateways': [_cfg_obj('Gateway', 'a', 'edge', chart='edge-1.9.0'),
+                                     _cfg_obj('Gateway', 'b', 'edge', chart='edge-1.10.0')]}
+        with self._custom_api():
+            c = rr._discover_config_charts(None, 'ns')[0]
+        self.assertEqual(c['image_tag'], '1.10.0')
+        self.assertIn('mixed chart versions', c['rollout_detail'])
+
+    def test_chart_without_label_gives_clear_422(self):
+        self.objects = {'gateways': [_cfg_obj('Gateway', 'gw', 'nolabel', chart=None)]}
+        apps, batch = mock.MagicMock(), mock.MagicMock()
+        for m in ('read_namespaced_deployment', 'read_namespaced_stateful_set', 'read_namespaced_daemon_set'):
+            getattr(apps, m).side_effect = rr.client.exceptions.ApiException(status=404)
+        for m in ('read_namespaced_cron_job', 'read_namespaced_job'):
+            getattr(batch, m).side_effect = rr.client.exceptions.ApiException(status=404)
+        for m in ('list_namespaced_deployment', 'list_namespaced_stateful_set', 'list_namespaced_daemon_set'):
+            getattr(apps, m).return_value = NS(items=[])
+        batch.list_namespaced_cron_job.return_value = NS(items=[])
+        batch.list_namespaced_job.return_value = NS(items=[])
+        with self._custom_api(), mock.patch.object(rr.client, 'AppsV1Api', return_value=apps), \
+             mock.patch.object(rr.client, 'BatchV1Api', return_value=batch):
+            r = self.client.post('/api/release/nominate', json={'service_name': 'nolabel', 'nominated_by': 'dev'})
+        self.assertEqual(r.status_code, 422)
+        self.assertIn('helm.sh/chart', r.get_json()['error'])
+        self.assertNotIn('nolabel', rr._read_board()['services'])
+
+    def test_kind_derived_from_plural(self):
+        # Without an explicit ":Kind", the singular of the plural is used (…ies → …y)
+        self.assertEqual(rr._parse_config_chart_resources('security.istio.io/v1/authorizationpolicies')[0][3],
+                         'Authorizationpolicy')
+
+    def test_discovery_can_be_disabled(self):
+        with mock.patch.object(rr, 'CONFIG_CHART_RESOURCES', []):
+            self.assertEqual(rr._discover_config_charts(None, 'ns'), [])
+
+    def test_config_parser(self):
+        self.assertEqual(rr._parse_config_chart_resources('networking.istio.io/v1/gateways:Gateway,bad,x/y/zs'),
+                         [('networking.istio.io', 'v1', 'gateways', 'Gateway'), ('x', 'y', 'zs', 'Z')])
 
 
 # ════════════════════════════════════════════════════════════════════════════

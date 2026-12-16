@@ -2380,6 +2380,39 @@ def _lookup_workload_version(api_client, name, namespace):
                     }, errors
         except client.exceptions.ApiException as e:
             errors.append(f'Helm release lookup: HTTP {e.status} {e.reason}')
+
+    # Config-only Helm chart (Gateway/VirtualService/AuthorizationPolicy/Certificate…)
+    if CONFIG_CHART_RESOURCES:
+        try:
+            workload_releases = set()
+            for lister, getter in ((apps_v1.list_namespaced_deployment, None),
+                                   (apps_v1.list_namespaced_stateful_set, None),
+                                   (apps_v1.list_namespaced_daemon_set, None),
+                                   (batch_v1.list_namespaced_cron_job, None),
+                                   (batch_v1.list_namespaced_job, None)):
+                try:
+                    for obj in _k8s_retry(lister, namespace).items:
+                        rel = _helm_release_of(obj.metadata)
+                        if rel:
+                            workload_releases.add(rel)
+                except client.exceptions.ApiException:
+                    pass
+            for c in _discover_config_charts(api_client, namespace, workload_releases):
+                if name in (c['helm_release'], f"{c['helm_release']}-config", c['name']):
+                    if not c['image_tag']:
+                        errors.append(f"Helm chart '{name}' found but its resources have no helm.sh/chart "
+                                      f"label, so the chart version is unknown")
+                        return None, errors
+                    return {
+                        'image': '',
+                        'image_tag': c['image_tag'],        # chart version (shown as the version)
+                        'helm_version': c['helm_version'],
+                        'kind': 'HelmChart',
+                        'resources': c['resources'],
+                        'helm_release': c['helm_release'],
+                    }, errors
+        except Exception as e:
+            errors.append(f'Config chart lookup: {type(e).__name__}: {str(e)[:150]}')
     return None, errors
 
 
@@ -2732,6 +2765,136 @@ def _workload_target(svc_name, svc_data):
     the first member workload (all members share the same image)."""
     members = (svc_data or {}).get('workloads') or []
     return (svc_data or {}).get('kind', 'Deployment'), (members[0] if members else svc_name)
+
+
+# ── Config-only Helm charts (no workloads) ───────────────────────────────────
+# Some charts only create Istio/cert-manager objects (Gateway, VirtualService,
+# AuthorizationPolicy, Certificate…) — no Deployment, so no image. They are
+# discovered from those objects' Helm labels and listed as kind "HelmChart":
+#   name     = Helm release (meta.helm.sh/release-name or app.kubernetes.io/instance,
+#              which Argo CD sets to the Application name)
+#   version  = chart version from the helm.sh/chart label
+# In version.yaml they appear with helm_version = chart version, image_version "".
+#   CONFIG_CHART_RESOURCES = group/version/plural[:Kind],...  ("" disables discovery)
+_DEFAULT_CONFIG_CHART_RESOURCES = ('networking.istio.io/v1beta1/gateways:Gateway,'
+                                   'networking.istio.io/v1beta1/virtualservices:VirtualService,'
+                                   'security.istio.io/v1beta1/authorizationpolicies:AuthorizationPolicy,'
+                                   'cert-manager.io/v1/certificates:Certificate')
+
+
+def _parse_config_chart_resources(spec):
+    out = []
+    for item in (spec or '').split(','):
+        item = item.strip()
+        if not item:
+            continue
+        path, _, kind = item.partition(':')
+        parts = path.split('/')
+        if len(parts) != 3:
+            print(f'[config-charts] ⚠️  Ignoring malformed CONFIG_CHART_RESOURCES entry: {item!r}')
+            continue
+        group, version, plural = parts
+        if not kind:
+            singular = plural[:-3] + 'y' if plural.endswith('ies') else plural[:-1]
+            kind = singular[:1].upper() + singular[1:]
+        out.append((group, version, plural, kind))
+    return out
+
+
+CONFIG_CHART_RESOURCES = _parse_config_chart_resources(
+    os.getenv('CONFIG_CHART_RESOURCES', _DEFAULT_CONFIG_CHART_RESOURCES))
+
+
+def _version_sort_key(v):
+    """Sort key so 1.10.0 > 1.9.0 (numeric parts compared as numbers)."""
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in re.split(r'[.\-+]', (v or '').lstrip('vV'))]
+
+
+def _discover_config_charts(api_client, namespace, workload_releases=(), taken_names=(), log_prefix='[config-charts]'):
+    """Find Helm releases in `namespace` that consist ONLY of config objects
+    (CONFIG_CHART_RESOURCES) and return one 'HelmChart' service entry per release.
+    Never raises: a missing CRD (404) or no RBAC (403) just means nothing found."""
+    if not CONFIG_CHART_RESOURCES:
+        return []
+    co = client.CustomObjectsApi(api_client)
+    releases = {}
+    for group, version, plural, kind in CONFIG_CHART_RESOURCES:
+        try:
+            items = co.list_namespaced_custom_object(
+                group, version, namespace, plural, _request_timeout=_REMOTE_TIMEOUT).get('items', [])
+        except client.exceptions.ApiException as e:
+            if e.status != 404:   # 404 = CRD not installed — normal
+                print(f'{log_prefix} {kind}: HTTP {e.status} {e.reason} (check RBAC for {group}/{plural})')
+            continue
+        except Exception as e:
+            # Network-level failure: the other resource types would fail the same way —
+            # stop instead of waiting for a timeout on each of them.
+            print(f'{log_prefix} {kind}: {type(e).__name__}: {str(e)[:150]} — skipping config-chart discovery')
+            break
+        for it in items:
+            md = it.get('metadata') or {}
+            labels, ann = md.get('labels') or {}, md.get('annotations') or {}
+            rel = (ann.get('meta.helm.sh/release-name') or labels.get('app.kubernetes.io/instance')
+                   or labels.get('release'))
+            if not rel or rel in workload_releases:
+                continue      # not Helm-managed, or part of an app that has workloads
+            r = releases.setdefault(rel, {'charts': set(), 'resources': [], 'not_ready': []})
+            if labels.get('helm.sh/chart'):
+                r['charts'].add(labels['helm.sh/chart'])
+            r['resources'].append(f"{kind}/{md.get('name')}")
+            if kind == 'Certificate':
+                conds = (it.get('status') or {}).get('conditions') or []
+                if not any(c.get('type') == 'Ready' and c.get('status') == 'True' for c in conds):
+                    r['not_ready'].append(f"Certificate/{md.get('name')} not Ready")
+    out = []
+    for rel, r in sorted(releases.items()):
+        charts = sorted(r['charts'], key=lambda c: _version_sort_key(_chart_version_only(c)))
+        chart = charts[-1] if charts else ''   # highest chart version (mixed = mid-rollout)
+        kinds = sorted({x.split('/')[0] for x in r['resources']})
+        detail = f"Config-only Helm chart: {', '.join(kinds)} ({len(r['resources'])} resources)"
+        if len(charts) > 1:
+            detail += f" — ⚠️ mixed chart versions: {', '.join(charts)}"
+        if not chart:
+            detail += ' — ⚠️ no helm.sh/chart label, chart version unknown'
+        if r['not_ready']:
+            detail += ' — ' + '; '.join(r['not_ready'])
+        n = len(r['resources'])
+        out.append({
+            'name': rel if rel not in taken_names else f'{rel}-config',
+            'kind': 'HelmChart',
+            'helm_release': rel,
+            'image': '',
+            'image_tag': _chart_version_only(chart) if chart else '',
+            'helm_version': chart or None,
+            'resources': sorted(r['resources']),
+            'replicas': n - len(r['not_ready']),
+            'desired_replicas': n,
+            'available': not r['not_ready'],
+            'rollout_status': 'degraded' if r['not_ready'] else 'running',
+            'rollout_detail': detail,
+            'created': None,
+        })
+    return out
+
+
+class _SkipImageTag(Exception):
+    """Internal: drift check already has the live version (no image to read)."""
+
+
+def _config_chart_live_version(api_client, namespace, svc_name, svc_data):
+    """Live chart version of a nominated config-only Helm chart ('' if not found)."""
+    rel = (svc_data or {}).get('helm_release') or svc_name
+    for c in _discover_config_charts(api_client, namespace):
+        if c['helm_release'] == rel:
+            return c['image_tag']
+    return ''
+
+
+def _with_config_charts(services, api_client, namespace, log_prefix):
+    """Append config-only Helm charts to a workload list (before Helm grouping)."""
+    workload_releases = {s.get('helm_release') for s in services if s.get('helm_release')}
+    names = {s.get('name') for s in services}
+    return services + _discover_config_charts(api_client, namespace, workload_releases, names, log_prefix)
 
 
 # ── Custom components (non-K8s: Spark/PySpark on Linux servers) ───────────────
@@ -3424,6 +3587,7 @@ def list_services():
                 services.append({
                     'name': d.metadata.name,
                     'kind': 'Deployment',
+                    'helm_release': _helm_release_of(d.metadata),
                     'image': image,
                     'image_tag': _extract_image_tag(image),
                     'helm_version': _extract_helm_version(d.metadata.labels),
@@ -3453,6 +3617,7 @@ def list_services():
                 services.append({
                     'name': s.metadata.name,
                     'kind': 'StatefulSet',
+                    'helm_release': _helm_release_of(s.metadata),
                     'image': image,
                     'image_tag': _extract_image_tag(image),
                     'helm_version': _extract_helm_version(s.metadata.labels),
@@ -3479,6 +3644,7 @@ def list_services():
                 services.append({
                     'name': d.metadata.name,
                     'kind': 'DaemonSet',
+                    'helm_release': _helm_release_of(d.metadata),
                     'image': image,
                     'image_tag': _extract_image_tag(image),
                     'helm_version': _extract_helm_version(d.metadata.labels),
@@ -3522,6 +3688,7 @@ def list_services():
         return jsonify({'error': str(e)}), 500
 
     print(f'[services] Total: {len(services)} services, {len(errors)} errors')
+    services = _with_config_charts(services, _local_api_client, namespace, '[services]')  # chart-only releases
     services = _group_helm_workloads(services)  # one entry per Helm release for CronJobs/Jobs
     result = {'services': services, 'namespace': namespace, 'count': len(services)}
     if errors:
@@ -4144,6 +4311,7 @@ def _list_services_from_api(api_client, namespace, log_prefix='[remote]'):
             services.append({
                 'name': d.metadata.name,
                 'kind': 'Deployment',
+                'helm_release': _helm_release_of(d.metadata),
                 'image': image,
                 'image_tag': _extract_image_tag(image),
                 'helm_version': _extract_helm_version(d.metadata.labels),
@@ -4170,6 +4338,7 @@ def _list_services_from_api(api_client, namespace, log_prefix='[remote]'):
             services.append({
                 'name': s.metadata.name,
                 'kind': 'StatefulSet',
+                'helm_release': _helm_release_of(s.metadata),
                 'image': image,
                 'image_tag': _extract_image_tag(image),
                 'helm_version': _extract_helm_version(s.metadata.labels),
@@ -4193,6 +4362,7 @@ def _list_services_from_api(api_client, namespace, log_prefix='[remote]'):
             services.append({
                 'name': d.metadata.name,
                 'kind': 'DaemonSet',
+                'helm_release': _helm_release_of(d.metadata),
                 'image': image,
                 'image_tag': _extract_image_tag(image),
                 'helm_version': _extract_helm_version(d.metadata.labels),
@@ -4222,6 +4392,7 @@ def _list_services_from_api(api_client, namespace, log_prefix='[remote]'):
     except Exception as e:
         print(f"{log_prefix} Jobs error: {e}")
 
+    services = _with_config_charts(services, api_client, namespace, log_prefix)  # chart-only releases
     return _group_helm_workloads(services)
 
 
@@ -4609,7 +4780,7 @@ def nominate_service():
             if uat_err:
                 print(f"[nominate] Cannot reach UAT cluster for version lookup: {uat_err}")
                 return jsonify({'error': f'Cannot reach the UAT cluster to read the version of '
-                                         f'{service_name}: {uat_err}'}), 502
+                                         f'{service_name}: {uat_err}'}), 424
             namespace = os.environ.get('UAT_NAMESPACE', NAMESPACE)
             print(f"[nominate] DEPLOY_ENV=prod → reading version from REMOTE UAT cluster, ns={namespace}")
         else:
@@ -4621,21 +4792,27 @@ def nominate_service():
         except Exception as e:
             print(f"[nominate] K8s lookup error: {e}")
             return jsonify({'error': f'Could not read the version of {service_name} from the UAT '
-                                     f'cluster: {type(e).__name__}. Please retry.'}), 502
+                                     f'cluster: {type(e).__name__}. Please retry.'}), 424
         if not resolved:
+            chart_errs = [e for e in lookup_errors if e.startswith("Helm chart '")]
+            if chart_errs:   # config-only chart found, but no helm.sh/chart label → version unknown
+                return jsonify({'error': chart_errs[0] + '. Add the standard Helm labels to the chart '
+                                         'templates, or nominate it as a custom component of type HelmChart.'}), 422
             if lookup_errors:
                 return jsonify({'error': f'Could not read {service_name} from UAT namespace '
-                                         f'{namespace}: {"; ".join(lookup_errors)}'}), 502
+                                         f'{namespace}: {"; ".join(lookup_errors)}'}), 424
             return jsonify({'error': f'{service_name} was not found in UAT namespace {namespace} '
-                                     f'(Deployment/StatefulSet/DaemonSet/CronJob/Job).'}), 404
+                                     f'(Deployment/StatefulSet/DaemonSet/CronJob/Job/Helm chart).'}), 404
         if not resolved.get('image_tag'):
-            return jsonify({'error': f'Could not determine an image tag for {service_name}.'}), 422
+            return jsonify({'error': f'Could not determine a version for {service_name}.'}), 422
 
     image = resolved['image']
     image_tag = resolved['image_tag']
     helm_version = resolved['helm_version']
     kind = resolved['kind']
     workloads = resolved.get('workloads')        # grouped Helm release → member workloads
+    resources = resolved.get('resources')        # config-only Helm chart → its objects
+    helm_release = resolved.get('helm_release') if kind == 'HelmChart' else None
 
     # ── 3. Read-modify-write under the board lock ──
     with _board_lock():
@@ -4660,6 +4837,12 @@ def nominate_service():
                 existing['workloads'] = workloads
             else:
                 existing.pop('workloads', None)
+            if resources:
+                existing['resources'] = resources
+            else:
+                existing.pop('resources', None)
+            if helm_release:
+                existing['helm_release'] = helm_release
             existing['is_custom'] = is_custom
             existing['notes'] = notes
             existing['jira_ids'] = jira_ids or existing.get('jira_ids', '')
@@ -4700,6 +4883,8 @@ def nominate_service():
                 'name': service_name,
                 'kind': kind,
                 **({'workloads': workloads} if workloads else {}),
+                **({'resources': resources} if resources else {}),
+                **({'helm_release': helm_release} if helm_release else {}),
                 'is_custom': is_custom,
                 'image': image,
                 'image_tag': image_tag,
@@ -5184,6 +5369,10 @@ def check_drift():
         live_image = ''
 
         try:
+            if kind == 'HelmChart':
+                live_image = ''
+                live_tag = _config_chart_live_version(apps_v1.api_client, namespace, svc_name, svc_data) or 'not found'
+                raise _SkipImageTag()
             if kind == 'Deployment':
                 d = _k8s_retry(apps_v1.read_namespaced_deployment, target, namespace)
                 containers = d.spec.template.spec.containers or []
@@ -5207,6 +5396,8 @@ def check_drift():
                 containers = j.spec.template.spec.containers or []
                 live_image = containers[0].image if containers else ''
             live_tag = _extract_image_tag(live_image)
+        except _SkipImageTag:
+            pass  # live_tag already set (config-only Helm chart → chart version)
         except Exception as e:
             print(f"[drift] Error checking {svc_name}: {e}")
             live_tag = 'unknown'
@@ -5509,6 +5700,26 @@ def _excluded_from_version_yaml(name, kind):
             and (name or '').lower().startswith(VERSION_YAML_EXCLUDE_PREFIXES))
 
 
+def _version_yaml_key(name, svc):
+    """version.yaml key: image name for workloads; for a config-only Helm chart
+    (no image) the Helm release name — never a display name like '<rel>-config'."""
+    if svc.get('kind') == 'HelmChart':
+        return svc.get('helm_release') or name
+    return _image_app_name(svc.get('image'), name)
+
+
+def _version_entry(svc):
+    """version.yaml values for one workload / board entry.
+    Config-only Helm charts (kind HelmChart) have no image: image_version "" and
+    helm_version = the chart version (custom components of type HelmChart store the
+    manually entered chart version in image_tag)."""
+    if svc.get('kind') == 'HelmChart':
+        chart = _chart_version_only(svc.get('helm_version')) or (svc.get('image_tag') or '')
+        return {'image_version': '', 'helm_version': chart}
+    return {'image_version': svc.get('image_tag') or svc.get('version') or '',
+            'helm_version': _chart_version_only(svc.get('helm_version'))}
+
+
 def _build_apps_manifest(board, prod_services, excluded=None):
     """Merge board nominations with non-nominated prod workloads, keyed by IMAGE name.
 
@@ -5531,8 +5742,9 @@ def _build_apps_manifest(board, prod_services, excluded=None):
         return False
 
     nominated = {name: svc for name, svc in (board.get('services') or {}).items()
-                 if not svc.get('is_custom') and not _skip(name, svc.get('kind', 'Deployment'), 'board')}
-    nominated_apps = {_image_app_name(svc.get('image'), name) for name, svc in nominated.items()}
+                 if (not svc.get('is_custom') or svc.get('kind') == 'HelmChart')
+                 and not _skip(name, svc.get('kind', 'Deployment'), 'board')}
+    nominated_apps = {_version_yaml_key(name, svc) for name, svc in nominated.items()}
 
     def _put(app_name, entry, source, workload, kind):
         cur = details.get(app_name)
@@ -5554,19 +5766,14 @@ def _build_apps_manifest(board, prod_services, excluded=None):
             continue
         if _skip(name, svc.get('kind', 'Deployment'), 'production'):
             continue
-        app_name = _image_app_name(svc.get('image'), name)
+        app_name = _version_yaml_key(name, svc)
         if app_name in nominated_apps:
             continue  # same image is being released via the board
-        _put(app_name, {
-            'image_version': svc.get('image_tag') or '',
-            'helm_version': _chart_version_only(svc.get('helm_version')),
-        }, 'production', name, svc.get('kind', 'Deployment'))
+        _put(app_name, _version_entry(svc), 'production', name, svc.get('kind', 'Deployment'))
 
     for name, svc in nominated.items():
-        _put(_image_app_name(svc.get('image'), name), {
-            'image_version': svc.get('image_tag') or svc.get('version') or '',
-            'helm_version': _chart_version_only(svc.get('helm_version')),
-        }, 'board', name, svc.get('kind', 'Deployment'))
+        _put(_version_yaml_key(name, svc), _version_entry(svc), 'board', name,
+             svc.get('kind', 'Deployment'))
     return apps, details, conflicts
 
 
@@ -7863,6 +8070,11 @@ def _tool_check_drift() -> str:
             nominated_tag = svc_data.get('image_tag', '')
             kind, target = _workload_target(svc_name, svc_data)
             live_tag = ''
+            if kind == 'HelmChart':
+                live_tag = _config_chart_live_version(apps_v1.api_client, namespace, svc_name, svc_data) or '?'
+                status = '✅ match' if live_tag == nominated_tag else '⚠️ DRIFT'
+                drift_items.append(f"{svc_name} (Helm chart) | nominated: {nominated_tag} | live: {live_tag} | {status}")
+                continue
             try:
                 if kind == 'Deployment':
                     d = _k8s_retry(apps_v1.read_namespaced_deployment, target, namespace)

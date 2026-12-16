@@ -59,6 +59,8 @@ MOCK_SERVICES = [
     # Simulate a rolling deployment (new version being deployed)
     {"name":"data-processor","kind":"Deployment","image":"registry.example.com/processor:v2.1.0","image_tag":"v2.1.0","helm_version":"processor-chart-0.3.0","replicas":1,"desired_replicas":2,"updated_replicas":1,"available_replicas":1,"unavailable_replicas":1,"available":False,"rollout_status":"rolling","rollout_detail":"Rolling update: 1/2 updated, 1/2 ready"},
     # CronJob
+    # Config-only Helm chart — Certificate + Gateway + VirtualService + AuthorizationPolicy, no image
+    {"name":"edge-gateway","kind":"HelmChart","helm_release":"edge-gateway","image":"","image_tag":"1.4.0","helm_version":"edge-gateway-1.4.0","resources":["AuthorizationPolicy/edge-gateway-authz","Certificate/edge-gateway-tls","Gateway/edge-gateway","VirtualService/edge-gateway"],"replicas":4,"desired_replicas":4,"available":True,"rollout_status":"running","rollout_detail":"Config-only Helm chart: AuthorizationPolicy, Certificate, Gateway, VirtualService (4 resources)"},
     # Shared infrastructure — never written to version.yaml (VERSION_YAML_EXCLUDE_PREFIXES)
     {"name":"redis-master","kind":"StatefulSet","image":"registry.example.com/redis:7.2.4","image_tag":"7.2.4","helm_version":"redis-18.6.1","replicas":1,"desired_replicas":1,"updated_replicas":1,"available":True,"rollout_status":"running","rollout_detail":"1/1 ready"},
     {"name":"jaeger-collector","kind":"Deployment","image":"registry.example.com/jaeger-collector:1.53.0","image_tag":"1.53.0","helm_version":"jaeger-1.0.2","replicas":1,"desired_replicas":1,"updated_replicas":1,"available_replicas":1,"unavailable_replicas":0,"available":True,"rollout_status":"running","rollout_detail":"1/1 ready"},
@@ -500,6 +502,7 @@ def nominate():
         helm = svc.get('helm_version')
         kind = svc.get('kind', 'Deployment')
     workloads = None if is_custom else svc.get('workloads')   # grouped Helm release members
+    resources = None if is_custom else svc.get('resources')   # config-only Helm chart objects
 
     existing = board['services'].get(name)
     action_prefix = 'exception-' if is_exception else ''
@@ -523,6 +526,7 @@ def nominate():
         svc_entry = {
             'name': name, 'kind': kind, 'is_custom': is_custom,
             **({'workloads': workloads} if workloads else {}),
+            **({'resources': resources} if resources else {}),
             'image': image, 'image_tag': tag, 'helm_version': helm,
             'nominated_by': by, 'nominated_at': now, 'updated_at': now, 'updated_by': by,
             'notes': notes, 'jira_ids': jira_ids, 'readiness': None, 'readiness_details': None,
@@ -1842,6 +1846,15 @@ def _mock_excluded(name, kind):
             and (name or '').lower().startswith(_MOCK_EXCLUDE_PREFIXES))
 
 
+def _mock_version_entry(svc):
+    """HelmChart (config-only chart, no image) → image_version "" + chart version."""
+    if svc.get('kind') == 'HelmChart':
+        return {'image_version': '',
+                'helm_version': _mock_chart_version_only(svc.get('helm_version')) or (svc.get('image_tag') or '')}
+    return {'image_version': svc.get('image_tag') or '',
+            'helm_version': _mock_chart_version_only(svc.get('helm_version'))}
+
+
 def _mock_build_e2e_apps(board):
     """apps keyed by image name: board nominations + non-nominated prod versions
     (infra workloads matching VERSION_YAML_EXCLUDE_PREFIXES are left out)."""
@@ -1849,7 +1862,7 @@ def _mock_build_e2e_apps(board):
     all_noms = board.get('services') or {}
     nominated = {}
     for n, s in all_noms.items():
-        if s.get('is_custom'):
+        if s.get('is_custom') and s.get('kind') != 'HelmChart':
             continue
         if _mock_excluded(n, s.get('kind', 'Deployment')):
             excluded.append(f"{n} ({s.get('kind', 'Deployment')}, board)")
@@ -1867,13 +1880,11 @@ def _mock_build_e2e_apps(board):
         app_name = _mock_image_app_name(svc.get('image'), name)
         if name in nominated or app_name in nominated_apps or app_name in apps:
             continue
-        apps[app_name] = {'image_version': svc.get('image_tag') or '',
-                          'helm_version': _mock_chart_version_only(svc.get('helm_version'))}
+        apps[app_name] = _mock_version_entry(svc)
         details[app_name] = {'source': 'production', 'workloads': [name], 'kind': svc.get('kind', '')}
     for name, svc in nominated.items():
         app_name = _mock_image_app_name(svc.get('image'), name)
-        apps[app_name] = {'image_version': svc.get('image_tag') or '',
-                          'helm_version': _mock_chart_version_only(svc.get('helm_version'))}
+        apps[app_name] = _mock_version_entry(svc)
         details[app_name] = {'source': 'board', 'workloads': [name], 'kind': svc.get('kind', '')}
     lines = ['apps:']
     for n in sorted(apps):
